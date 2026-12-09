@@ -7,7 +7,7 @@ Everything the Gentle Shell app does, screen by screen. The [README](../README.m
 | Section | What's in it |
 | --- | --- |
 | [How it works](#how-it-works) | One Gentle Shell per tab, and the limits of an RPC host. |
-| [Your workspace](#your-workspace) | Workspaces and tiling, vertical tabs, `gsd` and the folder explorer, terminals, files, Git, the command palette, sessions, instances and notifications. |
+| [Your workspace](#your-workspace) | Workspaces and tiling, vertical tabs, `gsd` and the folder explorer, terminals, files, Git, the command palette, sessions, instances, notifications and the system monitor. |
 | [The conversation](#the-conversation) | Start screen, streaming answers and tool cards, the composer, attachments, session chips, changed files and sounds. |
 | [Generative UI](#generative-ui) | Diagrams, panels, run plans, change review, sequence diagrams, data models, state machines, timelines and HTML pages. |
 | [Agents and control](#agents-and-control) | Agents, profiles, permissions, review mode, where agents run, providers, and usage. |
@@ -216,6 +216,10 @@ Click it for the list: each row shows the device or page, the agent tab that ope
 ### Notifications (🔔) — One inbox for extension notices
 
 Extension notices go to a notification center instead of piling up as toasts; only warnings and errors still toast. The badge counts unread notices, repeats from the same session collapse into `×N` (the same message from two sessions stays two entries), and clicking a notice jumps to the session that raised it, across workspaces and tabs. A notice whose pane was closed, or whose pane now shows another session (after `/new`, `/clone` or opening a saved session there), says so on its row and when clicked instead of opening something else.
+
+### System monitor — CPU, GPU and RAM at a glance
+
+A small chip in the title bar, right before the bell, shows how much of this computer's CPU, GPU and RAM is in use now, as three percentages (`CPU  12% · GPU  25% · RAM  61%`), refreshed every 2 seconds. It shows current values only: no history, chart or setting. One sampler serves every window and reads the machine off the UI thread. CPU shows `–` until its second sample (its usage is the change between two); RAM is used over total memory. The GPU comes from IOKit on macOS (the `IOAccelerator` entries' `Device Utilization %`, the busiest GPU when there are several); where it can't be read (Windows, Linux) the chip leaves the GPU out and keeps CPU and RAM. Its digits are monospaced, so the title bar doesn't shift as values change.
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 

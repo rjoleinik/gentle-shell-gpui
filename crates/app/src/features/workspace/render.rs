@@ -705,10 +705,14 @@ impl Render for Workspace {
                                         d.children(self.render_devices_button(cx))
                                     })
                                     .children(self.render_tray(cx))
+                                    // CPU, GPU and RAM now, always shown,
+                                    // right before the bell.
+                                    .children(crate::features::sysmon::chip(cx))
                                     .when(title_utilities, |d| {
                                         d.child({
                                             let weak = cx.entity().downgrade();
                                             div()
+                                                .debug_selector(|| "title-bar-bell".into())
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation()
                                                 })
@@ -1166,9 +1170,10 @@ pub(super) mod tests {
         Category, OpenWorkspaces, Overlay, Space, Tab, TabLayout, TabState, Workspace,
         tab_panel::tests::with_workspace,
     };
-    use crate::features::remote;
     use crate::features::workspaces::{SavedPane, SavedTab};
+    use crate::features::{remote, sysmon};
     use crate::shared::pane::{PaneKind, PaneTree};
+    use gentle_core::sysmon::Reading;
 
     /// A workspace drawn as its window's root, `width` px wide at `scale`
     /// times the interface size.
@@ -1397,6 +1402,115 @@ pub(super) mod tests {
             &mut cx,
         );
         assert_eq!(cx.debug_bounds("title-bar-actions"), Some(before));
+    }
+
+    /// A reading with every value, GPU included.
+    fn full(cpu: u8, gpu: u8, ram: u8) -> Reading {
+        Reading {
+            cpu: Some(cpu),
+            gpu: Some(gpu),
+            ram: Some(ram),
+        }
+    }
+
+    /// The title bar with the system monitor running, showing `reading`.
+    fn monitored(
+        cx: &mut TestAppContext,
+        width: f32,
+        scale: f32,
+        reading: Reading,
+    ) -> VisualTestContext {
+        let mut cx = title_bar(cx, width, scale);
+        cx.update(|_, cx| sysmon::start(cx));
+        draw(&mut cx);
+        read(reading, &mut cx);
+        cx
+    }
+
+    /// The monitor shows `reading`, as if just sampled.
+    fn read(reading: Reading, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| sysmon::show(reading, cx));
+        draw(cx);
+    }
+
+    #[gpui_kit::test]
+    fn the_system_monitor_chip_sits_beside_the_bell(cx: &mut TestAppContext) {
+        let mut cx = monitored(cx, 1280., 1., full(12, 25, 61));
+        let chip = shown_whole("sysmon-chip", &mut cx).expect("the monitor chip");
+        let bell = shown_whole("title-bar-bell", &mut cx).expect("the bell");
+        let actions = shown_whole("title-bar-actions", &mut cx).unwrap();
+        // In the action group, right before the bell, one gap apart.
+        assert!(chip.left() >= actions.left() && chip.right() <= actions.right());
+        let gap = cx.update(|window, _| gpui::rems(0.25).to_pixels(window.rem_size()));
+        assert!(
+            ((bell.left() - chip.right()) - gap).abs() <= px(1.),
+            "chip: {chip:?}, bell: {bell:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_system_monitor_chip_stays_whole_in_narrow_and_wide_windows(cx: &mut TestAppContext) {
+        // 720 px is the window's minimum width; a GPU reading is the widest.
+        for width in [720., 1280.] {
+            for scale in [0.8, 1., 1.5] {
+                let mut cx = monitored(cx, width, scale, full(100, 100, 100));
+                for selector in ["sysmon-chip", "title-bar-bell", "title-bar-actions"] {
+                    assert!(
+                        shown_whole(selector, &mut cx).is_some(),
+                        "{selector} at {width} px, {scale}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_system_monitor_chip_keeps_the_title_bar_actions_in_place(cx: &mut TestAppContext) {
+        let mut cx = monitored(cx, 720., 1., full(0, 0, 0));
+        let chip = shown_whole("sysmon-chip", &mut cx).unwrap();
+        let bell = shown_whole("title-bar-bell", &mut cx).unwrap();
+        let actions = shown_whole("title-bar-actions", &mut cx).unwrap();
+        // Values from 0 to 100, and CPU before its second sample, keep the
+        // chip's width: nothing in the title bar moves as they change.
+        let pending_cpu = Reading {
+            cpu: None,
+            ..full(37, 5, 61)
+        };
+        for reading in [full(100, 100, 100), full(7, 42, 99), pending_cpu] {
+            read(reading, &mut cx);
+            assert_eq!(cx.debug_bounds("sysmon-chip"), Some(chip), "{reading:?}");
+            assert_eq!(cx.debug_bounds("title-bar-bell"), Some(bell), "{reading:?}");
+            assert_eq!(
+                cx.debug_bounds("title-bar-actions"),
+                Some(actions),
+                "{reading:?}"
+            );
+        }
+
+        // Without a GPU value the chip drops that segment: it narrows
+        // toward the bell, which stays put with everything right of it.
+        let no_gpu = Reading {
+            gpu: None,
+            ..full(12, 0, 61)
+        };
+        read(no_gpu, &mut cx);
+        let narrow = shown_whole("sysmon-chip", &mut cx).unwrap();
+        let with_less = shown_whole("title-bar-actions", &mut cx).unwrap();
+        assert!(narrow.size.width < chip.size.width);
+        assert!((narrow.right() - chip.right()).abs() <= px(1.));
+        assert_eq!(cx.debug_bounds("title-bar-bell"), Some(bell));
+        assert!((with_less.right() - actions.right()).abs() <= px(1.));
+        assert!(
+            ((actions.size.width - with_less.size.width) - (chip.size.width - narrow.size.width))
+                .abs()
+                <= px(1.),
+            "actions: {actions:?} → {with_less:?}, chip: {chip:?} → {narrow:?}"
+        );
+
+        // And it comes back when the GPU reports again.
+        read(full(0, 0, 0), &mut cx);
+        assert_eq!(cx.debug_bounds("sysmon-chip"), Some(chip));
+        assert_eq!(cx.debug_bounds("title-bar-actions"), Some(actions));
     }
 
     #[test]

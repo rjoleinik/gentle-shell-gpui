@@ -63,6 +63,7 @@ pub mod session_title;
 pub mod sessions;
 pub mod setup;
 pub mod skill_source;
+pub mod sysmon;
 pub mod system_open;
 pub mod text;
 pub mod theme_decorations;

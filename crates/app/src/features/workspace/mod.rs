@@ -718,6 +718,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // The title bar's system monitor: one sampler for every window.
+        crate::features::sysmon::start(cx);
         let saved = workspaces::load();
         let layout_profiles = LayoutProfiles::from_saved(&saved);
         let presentation = layout_profiles.current().clone();
