@@ -1,7 +1,12 @@
 //! The title bar's system monitor: this computer's CPU, GPU and RAM in use
-//! now, as whole percentages. The app samples the machine (`sysinfo`, and
-//! IOKit for the GPU on macOS) and hands the raw numbers here; this module
-//! turns them into percentages and into the chip's text.
+//! now, as whole percentages. The app samples the machine (`sysinfo`; for
+//! the GPU, IOKit on macOS, performance counters on Windows, sysfs and
+//! `nvidia-smi` on Linux) and hands the raw numbers here; this module turns
+//! them into percentages and into the chip's text. [`pdh`] and [`linux`]
+//! read the Windows and Linux sources.
+
+pub mod linux;
+pub mod pdh;
 
 /// Between two segments of the chip.
 pub const SEPARATOR: &str = " · ";

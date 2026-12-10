@@ -12,6 +12,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 use sysinfo::System;
 
+use crate::platform::gpu::Gpu;
 use crate::shared::{language, ui};
 
 /// How often the machine is read.
@@ -112,10 +113,12 @@ impl Render for Monitor {
 }
 
 /// The machine's counters, kept between samples: CPU usage is the change
-/// since the previous refresh.
+/// since the previous refresh, and some GPU readers compare with their
+/// previous sample too.
 struct Sampler {
     system: System,
     refreshes: u32,
+    gpu: Gpu,
 }
 
 impl Sampler {
@@ -123,6 +126,7 @@ impl Sampler {
         Self {
             system: System::new(),
             refreshes: 0,
+            gpu: Gpu::new(),
         }
     }
 
@@ -132,7 +136,7 @@ impl Sampler {
         self.refreshes = self.refreshes.saturating_add(1);
         Reading {
             cpu: model::cpu_percent(self.refreshes, f64::from(self.system.global_cpu_usage())),
-            gpu: model::gpu_percent(crate::platform::gpu::utilization()),
+            gpu: model::gpu_percent(self.gpu.read()),
             ram: model::used_percent(self.system.used_memory(), self.system.total_memory()),
         }
     }
