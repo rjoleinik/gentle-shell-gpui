@@ -7,7 +7,7 @@
 //! `std::fs` and `std::process`, so its tests run on any Unix against a fake
 //! tree; only [`Reader::system`] names the real `/sys/class/drm`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -47,6 +47,9 @@ pub(super) struct Reader {
     /// Only counters read in the last sample stay, so a GT that went to
     /// sleep (or away) starts over with no value.
     idle: HashMap<PathBuf, (u64, Instant)>,
+    /// Idle counters with no enable flag beside them (`xe`) seen moving
+    /// this session: proof that the GT's power saving works.
+    moved: HashSet<PathBuf>,
 }
 
 impl Reader {
@@ -63,6 +66,7 @@ impl Reader {
             nvidia_smi_timeout: NVIDIA_SMI_TIMEOUT,
             nvidia_smi_failures: 0,
             idle: HashMap::new(),
+            moved: HashSet::new(),
         }
     }
 
@@ -98,7 +102,11 @@ impl Reader {
         self.idle = idle;
         // `nvidia-smi` wakes every NVIDIA GPU it queries, so it doesn't run
         // while one sleeps (that one already counts as idle); such a skipped
-        // sample counts neither as a failure nor as a success.
+        // sample counts neither as a failure nor as a success. Known limit:
+        // a sleeping NVIDIA GPU is only seen through its DRM `card*` entry,
+        // which exists only with `nvidia-drm` loaded. Without it there is no
+        // such entry, `nvidia-smi` runs every sample and may wake the GPU.
+        // (No PCI scan here on purpose.)
         if !nvidia_asleep
             && self.nvidia_smi_failures < NVIDIA_SMI_GIVE_UP
             && let Some(program) = &self.nvidia_smi
@@ -121,7 +129,7 @@ impl Reader {
     /// `None` on a GT's first sample and where its idle state can't be
     /// trusted. Each counter read goes into `idle` for the next sample.
     fn intel(
-        &self,
+        &mut self,
         card: &Path,
         driver: Driver,
         now: Instant,
@@ -130,18 +138,34 @@ impl Reader {
         let mut busiest = None;
         for (counter, kind, rc6_enable) in idle_counters(card, driver) {
             // With RC6 off the GT never counts as idle and would read 100%.
-            if let Some(rc6_enable) = rc6_enable
-                && read(&rc6_enable).and_then(|s| model::rc6_enabled(&s)) != Some(true)
+            if let Some(rc6_enable) = &rc6_enable
+                && read(rc6_enable).and_then(|s| model::rc6_enabled(&s)) != Some(true)
             {
                 continue;
             }
             let Some(value) = read(&counter).and_then(|s| kind.value(&s)) else {
                 continue;
             };
-            let busy = self.idle.get(&counter).and_then(|&(before, at)| {
+            let previous = self.idle.get(&counter).copied();
+            let mut busy = previous.and_then(|(before, at)| {
                 let wall = now.saturating_duration_since(at).as_secs_f64() * 1000.;
                 kind.busy(before, value, wall)
             });
+            // With no enable flag to read (`xe`), power saving switched off
+            // would read 100% forever. So such a GT gives a value only once
+            // its idle counter has been seen to move this session (a GT
+            // with power saving off never moves it). The trade-off: a GT
+            // truly 100% busy from the first sample shows no value until it
+            // idles once, and one whose power saving is switched off later
+            // in the session can read 100%.
+            if rc6_enable.is_none() {
+                if previous.is_some_and(|(before, _)| value > before) {
+                    self.moved.insert(counter.clone());
+                }
+                if !self.moved.contains(&counter) {
+                    busy = None;
+                }
+            }
             idle.insert(counter, (value, now));
             busiest = busiest.max(busy);
         }
@@ -655,5 +679,166 @@ echo '[N/A]'"#,
         let program = tree.program(&format!("touch '{}'; echo 42", ran.display()));
         assert_eq!(tree.reader(Some(program)).read(Instant::now()), [0]);
         assert!(!ran.exists(), "nvidia-smi ran while the GPU slept");
+    }
+
+    #[test]
+    fn an_xe_gt_whose_idle_counter_never_moves_gives_no_value() {
+        // Power saving off: the GT is never idle in it, so its counter
+        // stays put and the estimate would always read 100%.
+        let tree = Tree::new();
+        tree.card("card0", "xe");
+        tree.file("card0/device/tile0/gt0/gtidle/idle_residency_ms", "4000\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        for sample in 0..6 {
+            assert_eq!(
+                reader.read(start + sample * 2 * SECOND),
+                Vec::<i64>::new(),
+                "sample {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_xe_gt_gives_values_once_its_idle_counter_has_moved() {
+        let tree = Tree::new();
+        tree.card("card0", "xe");
+        let file = "card0/device/tile0/gt0/gtidle/idle_residency_ms";
+        tree.file(file, "4000\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        // Busy from the start: no sign yet that power saving is on.
+        assert_eq!(reader.read(start), Vec::<i64>::new());
+        assert_eq!(reader.read(start + 2 * SECOND), Vec::<i64>::new());
+        // The sample that sees it move gives the value: idle 0.5 s of 2.
+        tree.file(file, "4500\n");
+        assert_eq!(reader.read(start + 4 * SECOND), [75]);
+        // From then on a still counter is a GT busy the whole time.
+        assert_eq!(reader.read(start + 6 * SECOND), [100]);
+        tree.file(file, "6500\n");
+        assert_eq!(reader.read(start + 8 * SECOND), [0]);
+    }
+
+    #[test]
+    fn each_xe_gt_must_move_its_own_counter() {
+        let tree = Tree::new();
+        tree.card("card0", "xe");
+        tree.file("card0/device/tile0/gt0/gtidle/idle_residency_ms", "0\n");
+        tree.file("card0/device/tile0/gt1/gtidle/idle_residency_ms", "0\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), Vec::<i64>::new());
+        // GT0 moved (idle 1.5 s of 2: 25%); GT1, still, would read 100%
+        // but hasn't shown its power saving works, so it doesn't count.
+        tree.file("card0/device/tile0/gt0/gtidle/idle_residency_ms", "1500\n");
+        assert_eq!(reader.read(start + 2 * SECOND), [25]);
+    }
+
+    #[test]
+    fn a_hung_nvidia_smi_is_killed_and_reaped() {
+        let tree = Tree::new();
+        tree.card("card0", "nvidia");
+        let pidfile = tree.0.join("pid");
+        let program = tree.program(&format!("echo $$ > '{}'\nexec sleep 30", pidfile.display()));
+        let mut reader = tree.reader(Some(program));
+        reader.nvidia_smi_timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        assert_eq!(reader.read(Instant::now()), Vec::<i64>::new());
+        assert!(started.elapsed() < 2 * SECOND, "{:?}", started.elapsed());
+        let pid = fs::read_to_string(&pidfile).unwrap().trim().to_string();
+        // Killed and reaped: no process, not even a zombie, has that pid.
+        let exists = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!exists, "nvidia-smi {pid} still exists after the timeout");
+    }
+
+    #[test]
+    fn a_suspended_cards_value_files_are_never_opened() {
+        // FIFOs at the value files: opening one with no writer blocks, so a
+        // reader that touched them wouldn't return.
+        let tree = Tree::new();
+        for (card, driver) in [("card0", "amdgpu"), ("card1", "i915"), ("card2", "xe")] {
+            tree.card(card, driver);
+            tree.file(
+                &format!("{card}/device/power/runtime_status"),
+                "suspended\n",
+            );
+        }
+        for path in [
+            "card0/device/gpu_busy_percent",
+            "card1/gt/gt0/rc6_enable",
+            "card1/gt/gt0/rc6_residency_ms",
+            "card2/device/tile0/gt0/gtidle/idle_residency_ms",
+        ] {
+            let path = tree.root().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        let root = tree.root();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Reader::new(root, None).read(Instant::now()));
+        });
+        assert_eq!(rx.recv_timeout(5 * SECOND).ok(), Some(vec![0, 0, 0]));
+    }
+
+    #[test]
+    fn an_intel_gt_that_goes_away_starts_over() {
+        let tree = Tree::new();
+        tree.card("card0", "i915");
+        for gt in ["gt0", "gt1"] {
+            tree.file(&format!("card0/gt/{gt}/rc6_enable"), "1\n");
+            tree.file(&format!("card0/gt/{gt}/rc6_residency_ms"), "1000\n");
+        }
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), Vec::<i64>::new());
+        fs::remove_file(tree.root().join("card0/gt/gt1/rc6_residency_ms")).unwrap();
+        tree.file("card0/gt/gt0/rc6_residency_ms", "2000\n");
+        assert_eq!(reader.read(start + 2 * SECOND), [50]);
+        // GT1 is back: its old baseline (1000, 4 s ago: 87%) isn't used.
+        tree.file("card0/gt/gt1/rc6_residency_ms", "1500\n");
+        tree.file("card0/gt/gt0/rc6_residency_ms", "3000\n");
+        assert_eq!(reader.read(start + 4 * SECOND), [50]);
+        tree.file("card0/gt/gt1/rc6_residency_ms", "3500\n");
+        tree.file("card0/gt/gt0/rc6_residency_ms", "3500\n");
+        assert_eq!(reader.read(start + 6 * SECOND), [75]);
+    }
+
+    #[test]
+    fn an_xe_counter_that_goes_back_gives_no_value_then_recovers() {
+        let tree = Tree::new();
+        tree.card("card0", "xe");
+        let file = "card0/device/tile0/gt0/gtidle/idle_residency_ms";
+        tree.file(file, "1000\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), Vec::<i64>::new());
+        tree.file(file, "500\n");
+        assert_eq!(reader.read(start + 2 * SECOND), Vec::<i64>::new());
+        // Moving forward from the new value also shows power saving works.
+        tree.file(file, "1500\n");
+        assert_eq!(reader.read(start + 4 * SECOND), [50]);
+    }
+
+    #[test]
+    fn intel_with_no_elapsed_time_gives_no_value() {
+        let tree = Tree::new();
+        tree.card("card0", "i915");
+        tree.file("card0/gt/gt0/rc6_enable", "1\n");
+        tree.file("card0/gt/gt0/rc6_residency_ms", "1000\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), Vec::<i64>::new());
+        tree.file("card0/gt/gt0/rc6_residency_ms", "1500\n");
+        assert_eq!(reader.read(start), Vec::<i64>::new());
     }
 }

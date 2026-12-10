@@ -41,7 +41,13 @@ pub fn start(cx: &mut App) {
     });
     let weak = monitor.downgrade();
     let sampler = cx.spawn(async move |cx| {
-        let mut sampler = Sampler::new();
+        // Built off the UI thread too: the GPU reader may look up a program
+        // (Linux, possibly through the login shell) or open the system's
+        // counters (Windows) when it starts.
+        let mut sampler = cx
+            .background_executor()
+            .spawn(async move { Sampler::new() })
+            .await;
         loop {
             let (back, reading) = cx
                 .background_executor()

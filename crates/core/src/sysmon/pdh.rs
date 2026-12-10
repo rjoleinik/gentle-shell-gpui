@@ -213,4 +213,37 @@ mod tests {
         assert_eq!(adapters([("garbage", 50.)]), Vec::<i64>::new());
         assert_eq!(adapters([]), Vec::<i64>::new());
     }
+
+    #[test]
+    fn an_adapter_is_its_busiest_engine_not_the_sum_of_its_engines() {
+        let e0 = "pid_1_luid_0x00000000_0x0000D1B5_phys_0_eng_0_engtype_3D";
+        let e1 = "pid_1_luid_0x00000000_0x0000D1B5_phys_0_eng_1_engtype_Copy";
+        assert_eq!(adapters([(e0, 40.), (e1, 40.)]), [40]);
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        let a = "pid_1_luid_0x00000000_0x0000D1B5_phys_0_eng_0_engtype_3D";
+        assert_eq!(adapters([(a, 250.)]), [100]);
+        assert_eq!(adapters([(a, f64::INFINITY)]), [100]);
+        assert_eq!(adapters([(a, f64::NEG_INFINITY)]), [0]);
+        assert_eq!(adapters([(a, 99.5)]), [100]);
+        assert_eq!(adapters([(a, 0.49)]), [0]);
+    }
+
+    #[test]
+    fn numbers_written_another_way_count_no_engine() {
+        for name in [
+            "pid_1_luid_0X00000000_0x0000D1B5_phys_0_eng_0_engtype_3D",
+            " pid_1_luid_0x00000000_0x0000D1B5_phys_0_eng_0_engtype_3D",
+            "pid_+1_luid_0x00000000_0x0000D1B5_phys_0_eng_0_engtype_3D",
+            "pid_1_luid_0x_0x0000D1B5_phys_0_eng_0_engtype_3D",
+            "pid_4294967296_luid_0x00000000_0x0000D1B5_phys_0_eng_0_engtype_3D",
+        ] {
+            assert_eq!(engine(name), None, "{name:?}");
+        }
+        assert!(
+            engine("pid_1_luid_0x00000000_0x0000D1B5_phys_0_eng_0_engtype_Video_Codec_0").is_some()
+        );
+    }
 }

@@ -8,7 +8,11 @@
 //!   long each GT spent idle in its power-saving state (RC6, `gtidle`)
 //!   between two samples: busy = 100 × (1 − Δidle / Δwall). This overstates
 //!   the load: a GT that is awake but has nothing to do counts as busy. With
-//!   RC6 disabled it would read 100% all the time, so it gives no value.
+//!   power saving off it would read 100% all the time. `i915` says whether
+//!   RC6 is on (`rc6_enable`), and a GT with it off gives no value. `xe` has
+//!   no such flag, so the app gives an `xe` GT a value only once its idle
+//!   counter has moved this session; power saving switched off later in the
+//!   session can still read 100%.
 //! - NVIDIA (`nvidia`): one `nvidia-smi` line per GPU.
 
 /// Whether a `/sys/class/drm` entry is a card (`card0`), not one of its
