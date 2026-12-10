@@ -10,6 +10,20 @@
 //! that matches Task Manager, not from Microsoft.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// The shortest time between two collections of the counters for a read
+/// to give values: the rate is computed between them, and one over a few
+/// milliseconds (the first read can follow the query's baseline that
+/// closely) is noise.
+pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether `since_collected`, the time since the previous collection, is
+/// long enough for a read to give values. A read that isn't gives none and
+/// doesn't collect, so the baseline stays.
+pub fn long_enough(since_collected: Duration) -> bool {
+    since_collected >= MIN_INTERVAL
+}
 
 /// One physical GPU: the adapter's LUID (high and low parts) and its
 /// physical index within a linked adapter.
@@ -103,6 +117,16 @@ mod tests {
     use super::*;
 
     const A: (u32, u32) = (0, 0xD1B5);
+
+    #[test]
+    fn a_read_needs_about_a_second_since_the_previous_collection() {
+        let ms = Duration::from_millis;
+        assert!(!long_enough(ms(0)));
+        assert!(!long_enough(ms(3)));
+        assert!(!long_enough(ms(999)));
+        assert!(long_enough(ms(1_000)));
+        assert!(long_enough(ms(2_000)));
+    }
 
     #[test]
     fn an_instance_name_is_one_engine_of_one_adapter() {

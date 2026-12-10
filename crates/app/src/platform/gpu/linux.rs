@@ -33,6 +33,15 @@ const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(3);
 /// out a one-off hiccup, and any successful run starts the count over.
 const NVIDIA_SMI_GIVE_UP: u32 = 3;
 
+/// A card's last reading and when its value files were last read (for
+/// NVIDIA, when `nvidia-smi` last ran): what decides whether it's read now
+/// ([`model::touch`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    last: Option<i64>,
+    touched: Option<Instant>,
+}
+
 /// The GPUs' readers and what the Intel estimate keeps between samples.
 pub(super) struct Reader {
     /// The directory holding the `card<N>` entries.
@@ -50,6 +59,16 @@ pub(super) struct Reader {
     /// Idle counters with no enable flag beside them (`xe`) seen moving
     /// this session: proof that the GT's power saving works.
     moved: HashSet<PathBuf>,
+    /// Each card read in the last sample (NVIDIA's aside), by its entry.
+    seen: HashMap<PathBuf, Seen>,
+    /// `nvidia-smi`'s values from its last run and when it ran.
+    nvidia_values: Vec<i64>,
+    nvidia_touched: Option<Instant>,
+    /// Whether a card of a driver this can't read has been logged.
+    unknown_logged: bool,
+    /// Where the reader says, once, why a GPU is left out: standard error,
+    /// replaced in tests.
+    log: Box<dyn FnMut(&str) + Send>,
 }
 
 impl Reader {
@@ -67,6 +86,11 @@ impl Reader {
             nvidia_smi_failures: 0,
             idle: HashMap::new(),
             moved: HashSet::new(),
+            seen: HashMap::new(),
+            nvidia_values: Vec::new(),
+            nvidia_touched: None,
+            unknown_logged: false,
+            log: Box::new(|line| eprintln!("{line}")),
         }
     }
 
@@ -74,12 +98,21 @@ impl Reader {
     pub(super) fn read(&mut self, now: Instant) -> Vec<i64> {
         let mut values = Vec::new();
         let mut idle = HashMap::new();
+        let mut seen = HashMap::new();
+        let mut nvidia_cards = Vec::new();
         let mut nvidia_asleep = false;
+        let mut unknown = Vec::new();
         for card in cards(&self.root) {
-            // A driver this can't read gives nothing, not even a 0.
-            let Some(driver) = driver(&card) else {
+            let Some(name) = driver_name(&card) else {
                 continue;
             };
+            // A driver this can't read gives nothing, not even a 0.
+            let Some(driver) = Driver::from_name(&name) else {
+                let entry = card.file_name().unwrap_or_default().to_string_lossy();
+                unknown.push(format!("{entry} ({name})"));
+                continue;
+            };
+            let before = self.seen.get(&card).copied().unwrap_or_default();
             // Reading a runtime-suspended GPU's files wakes it, and a
             // sample every couple of seconds would keep a laptop's discrete
             // GPU awake: asleep is idle, and nothing else is read.
@@ -87,6 +120,33 @@ impl Reader {
             {
                 values.push(0);
                 nvidia_asleep |= driver == Driver::Nvidia;
+                // Idle, but not read: a quiet window still counts from
+                // the last read.
+                seen.insert(
+                    card,
+                    Seen {
+                        last: Some(0),
+                        ..before
+                    },
+                );
+                continue;
+            }
+            // Read below, all NVIDIA GPUs at once.
+            if driver == Driver::Nvidia {
+                nvidia_cards.push(card);
+                continue;
+            }
+            // An idle card left alone so it can suspend keeps its last
+            // value, and an Intel GT its baseline, so the estimate on the
+            // next read spans the whole window.
+            if !touch(&card, before, now) {
+                values.extend(before.last);
+                idle.extend(
+                    (self.idle.iter())
+                        .filter(|(counter, _)| counter.starts_with(&card))
+                        .map(|(counter, read)| (counter.clone(), *read)),
+                );
+                seen.insert(card, before);
                 continue;
             }
             let value = match driver {
@@ -94,33 +154,79 @@ impl Reader {
                     read(&card.join("device/gpu_busy_percent")).and_then(|s| model::amd_busy(&s))
                 }
                 Driver::I915 | Driver::Xe => self.intel(&card, driver, now, &mut idle),
-                // Read below, all NVIDIA GPUs at once.
                 Driver::Nvidia => None,
             };
             values.extend(value);
+            let touched = Some(now);
+            seen.insert(
+                card,
+                Seen {
+                    last: value,
+                    touched,
+                },
+            );
         }
         self.idle = idle;
-        // `nvidia-smi` wakes every NVIDIA GPU it queries, so it doesn't run
-        // while one sleeps (that one already counts as idle); such a skipped
-        // sample counts neither as a failure nor as a success. Known limit:
-        // a sleeping NVIDIA GPU is only seen through its DRM `card*` entry,
-        // which exists only with `nvidia-drm` loaded. Without it there is no
-        // such entry, `nvidia-smi` runs every sample and may wake the GPU.
-        // (No PCI scan here on purpose.)
-        if !nvidia_asleep
-            && self.nvidia_smi_failures < NVIDIA_SMI_GIVE_UP
-            && let Some(program) = &self.nvidia_smi
-        {
-            match run(program, &NVIDIA_SMI_ARGS, self.nvidia_smi_timeout) {
-                // A run that printed no number (`N/A`) still worked.
-                Some(stdout) => {
-                    self.nvidia_smi_failures = 0;
-                    values.extend(model::nvidia_smi(&stdout));
-                }
-                None => self.nvidia_smi_failures += 1,
-            }
+        self.seen = seen;
+        if !unknown.is_empty() && !self.unknown_logged {
+            self.unknown_logged = true;
+            (self.log)(&format!(
+                "gentle-shell-gpui: system monitor: no GPU reader for {}; left out",
+                unknown.join(", ")
+            ));
+        }
+        if !nvidia_asleep {
+            values.extend(self.nvidia(&nvidia_cards, now));
         }
         values
+    }
+
+    /// The NVIDIA GPUs' utilization from `nvidia-smi`, `cards` being their
+    /// DRM entries, none of them asleep.
+    ///
+    /// `nvidia-smi` wakes every NVIDIA GPU it queries, so the caller doesn't
+    /// run it while one sleeps (that one already counts as idle); such a
+    /// skipped sample counts neither as a failure nor as a success. Known
+    /// limit: a sleeping NVIDIA GPU is only seen through its DRM `card*`
+    /// entry, which exists only with `nvidia-drm` loaded. Without it there
+    /// is no such entry, `nvidia-smi` runs every sample and may wake the
+    /// GPU. (No PCI scan here on purpose.) It doesn't run either while
+    /// every NVIDIA card is idle and may still suspend ([`touch`]): they
+    /// keep the last run's values, and such a sample counts neither way.
+    fn nvidia(&mut self, cards: &[PathBuf], now: Instant) -> Vec<i64> {
+        if self.nvidia_smi_failures >= NVIDIA_SMI_GIVE_UP {
+            return Vec::new();
+        }
+        let Some(program) = &self.nvidia_smi else {
+            return Vec::new();
+        };
+        let seen = Seen {
+            last: self.nvidia_values.iter().max().copied(),
+            touched: self.nvidia_touched,
+        };
+        if !cards.is_empty() && cards.iter().all(|card| !touch(card, seen, now)) {
+            return self.nvidia_values.clone();
+        }
+        self.nvidia_touched = Some(now);
+        match run(program, &NVIDIA_SMI_ARGS, self.nvidia_smi_timeout) {
+            // A run that printed no number (`N/A`) still worked.
+            Some(stdout) => {
+                self.nvidia_smi_failures = 0;
+                self.nvidia_values = model::nvidia_smi(&stdout);
+            }
+            None => {
+                self.nvidia_values.clear();
+                self.nvidia_smi_failures += 1;
+                if self.nvidia_smi_failures == NVIDIA_SMI_GIVE_UP {
+                    (self.log)(&format!(
+                        "gentle-shell-gpui: system monitor: nvidia-smi failed \
+                         {NVIDIA_SMI_GIVE_UP} times in a row and won't run again; \
+                         NVIDIA GPUs are left out until the app restarts"
+                    ));
+                }
+            }
+        }
+        self.nvidia_values.clone()
     }
 
     /// An Intel card's estimated utilization: its busiest GT's, from how
@@ -231,10 +337,28 @@ fn numbered(dir: &Path, prefix: &str) -> Vec<PathBuf> {
     found
 }
 
-/// The card's driver, from where its `device/driver` link points.
-fn driver(card: &Path) -> Option<Driver> {
+/// The name of the card's driver, from where its `device/driver` link
+/// points.
+fn driver_name(card: &Path) -> Option<String> {
     let target = std::fs::read_link(card.join("device/driver")).ok()?;
-    Driver::from_name(&target.file_name()?.to_string_lossy())
+    Some(target.file_name()?.to_string_lossy().into_owned())
+}
+
+/// Whether to read `card`'s value files now, given what was `seen` of it.
+/// Its power files are only read for a card whose last reading was idle;
+/// `runtime_status` is checked every sample anyway. See [`model::touch`]
+/// (a mitigation inferred from kernel behavior, unproven on hardware).
+fn touch(card: &Path, seen: Seen, now: Instant) -> bool {
+    if seen.last != Some(0) {
+        return true;
+    }
+    let power = card.join("device/power");
+    model::touch(
+        seen.last,
+        read(&power.join("control")).as_deref(),
+        read(&power.join("autosuspend_delay_ms")).as_deref(),
+        seen.touched.map(|at| now.saturating_duration_since(at)),
+    )
 }
 
 /// A sysfs file's text; `None` when it's missing or its read fails (a
@@ -365,7 +489,60 @@ mod tests {
         fn reader(&self, nvidia_smi: Option<PathBuf>) -> Reader {
             Reader::new(self.root(), nvidia_smi)
         }
+
+        /// A reader whose log lines go into the returned list.
+        fn logged_reader(
+            &self,
+            nvidia_smi: Option<PathBuf>,
+        ) -> (Reader, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+            let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut reader = self.reader(nvidia_smi);
+            let sink = lines.clone();
+            reader.log = Box::new(move |line| sink.lock().unwrap().push(line.to_string()));
+            (reader, lines)
+        }
+
+        /// A card's runtime power management: its `control` and its
+        /// `autosuspend_delay_ms`, each left out when `None`.
+        fn power(&self, card: &str, control: Option<&str>, delay: Option<&str>) {
+            for (name, text) in [("control", control), ("autosuspend_delay_ms", delay)] {
+                if let Some(text) = text {
+                    self.file(&format!("{card}/device/power/{name}"), &format!("{text}\n"));
+                }
+            }
+        }
+
+        /// A FIFO in place of the file at `path`: opening it with no writer
+        /// blocks, so a reader that touched it wouldn't return.
+        fn fifo(&self, path: &str) {
+            let path = self.root().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let _ = fs::remove_file(&path);
+            let made = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
     }
+
+    /// `reader.read(now)` on another thread; the reader and the values, or
+    /// `None` when it doesn't return within 5 s (it opened a FIFO).
+    fn read_off_thread(mut reader: Reader, now: Instant) -> Option<(Reader, Vec<i64>)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let values = reader.read(now);
+            let _ = tx.send((reader, values));
+        });
+        rx.recv_timeout(5 * SECOND).ok()
+    }
+
+    /// An autosuspend delay of 5 s and the quiet window it gives.
+    const DELAY: &str = "5000";
+    const WINDOW: Duration = Duration::from_millis(5_000)
+        .checked_add(model::QUIET_MARGIN)
+        .unwrap();
+    const MS: Duration = Duration::from_millis(1);
 
     impl Drop for Tree {
         fn drop(&mut self) {
@@ -827,6 +1004,238 @@ echo '[N/A]'"#,
         // Moving forward from the new value also shows power saving works.
         tree.file(file, "1500\n");
         assert_eq!(reader.read(start + 4 * SECOND), [50]);
+    }
+
+    #[test]
+    fn an_idle_card_is_left_alone_until_its_autosuspend_delay_has_passed() {
+        let tree = Tree::new();
+        tree.card("card0", "amdgpu");
+        tree.power("card0", Some("auto"), Some(DELAY));
+        tree.file("card0/device/gpu_busy_percent", "0\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), [0]);
+        // Busy now, but within the window it keeps its last value.
+        tree.file("card0/device/gpu_busy_percent", "40\n");
+        for at in [2 * SECOND, 4 * SECOND, WINDOW] {
+            assert_eq!(reader.read(start + at), [0], "{at:?}");
+        }
+        // Just past the window it's read again, and while busy every sample.
+        let back = start + WINDOW + MS;
+        assert_eq!(reader.read(back), [40]);
+        tree.file("card0/device/gpu_busy_percent", "0\n");
+        assert_eq!(reader.read(back + 2 * SECOND), [0]);
+        // Idle again: a new window from that read.
+        tree.file("card0/device/gpu_busy_percent", "55\n");
+        assert_eq!(reader.read(back + 2 * SECOND + WINDOW), [0]);
+        assert_eq!(reader.read(back + 2 * SECOND + WINDOW + MS), [55]);
+    }
+
+    #[test]
+    fn an_idle_cards_value_files_are_never_opened_in_its_quiet_window() {
+        let tree = Tree::new();
+        tree.card("card0", "amdgpu");
+        tree.file("card0/device/gpu_busy_percent", "5\n");
+        tree.card("card1", "i915");
+        tree.file("card1/gt/gt0/rc6_enable", "1\n");
+        tree.file("card1/gt/gt0/rc6_residency_ms", "1000\n");
+        for card in ["card0", "card1"] {
+            tree.power(card, Some("auto"), Some(DELAY));
+        }
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), [5]);
+        // Both idle from here (the Intel GT the whole 2 s): both read 0,
+        // and both were last read now.
+        tree.file("card0/device/gpu_busy_percent", "0\n");
+        tree.file("card1/gt/gt0/rc6_residency_ms", "3000\n");
+        let idle = start + 2 * SECOND;
+        assert_eq!(reader.read(idle), [0, 0]);
+        for path in [
+            "card0/device/gpu_busy_percent",
+            "card1/gt/gt0/rc6_enable",
+            "card1/gt/gt0/rc6_residency_ms",
+        ] {
+            tree.fifo(path);
+        }
+        let mut reader = Some(reader);
+        for at in [2 * SECOND, 4 * SECOND, WINDOW] {
+            let (back, values) = read_off_thread(reader.take().unwrap(), idle + at)
+                .expect("a value file was opened");
+            assert_eq!(values, [0, 0], "{at:?}");
+            reader = Some(back);
+        }
+    }
+
+    #[test]
+    fn intels_estimate_spans_the_whole_quiet_window() {
+        let tree = Tree::new();
+        tree.card("card0", "i915");
+        tree.power("card0", Some("auto"), Some(DELAY));
+        tree.file("card0/gt/gt0/rc6_enable", "1\n");
+        tree.file("card0/gt/gt0/rc6_residency_ms", "1000\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), Vec::<i64>::new());
+        tree.file("card0/gt/gt0/rc6_residency_ms", "3000\n");
+        let idle = start + 2 * SECOND;
+        assert_eq!(reader.read(idle), [0]);
+        assert_eq!(reader.read(idle + 2 * SECOND), [0]);
+        // Read again 8 s after the last read, idle 4 s of them: 50%.
+        tree.file("card0/gt/gt0/rc6_residency_ms", "7000\n");
+        let back = idle + 8 * SECOND;
+        assert_eq!(reader.read(back), [50]);
+        // Busy: read every sample again (not idle at all for 2 s).
+        assert_eq!(reader.read(back + 2 * SECOND), [100]);
+    }
+
+    #[test]
+    fn cards_without_a_usable_autosuspend_are_read_every_sample() {
+        // `control` on, a negative delay (never), and power files that
+        // can't be read.
+        for (control, delay) in [
+            (Some("on"), Some(DELAY)),
+            (Some("auto"), Some("-1")),
+            (Some("auto"), None),
+            (None, Some(DELAY)),
+        ] {
+            let tree = Tree::new();
+            tree.card("card0", "amdgpu");
+            tree.power("card0", control, delay);
+            tree.file("card0/device/gpu_busy_percent", "0\n");
+            let mut reader = tree.reader(None);
+            let start = Instant::now();
+            assert_eq!(reader.read(start), [0]);
+            tree.file("card0/device/gpu_busy_percent", "40\n");
+            assert_eq!(
+                reader.read(start + 2 * SECOND),
+                [40],
+                "{control:?} {delay:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_card_that_suspends_in_its_quiet_window_is_seen_at_once() {
+        let tree = Tree::new();
+        tree.card("card0", "i915");
+        tree.power("card0", Some("auto"), Some(DELAY));
+        tree.file("card0/gt/gt0/rc6_enable", "1\n");
+        tree.file("card0/gt/gt0/rc6_residency_ms", "1000\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), Vec::<i64>::new());
+        tree.file("card0/gt/gt0/rc6_residency_ms", "3000\n");
+        let idle = start + 2 * SECOND;
+        assert_eq!(reader.read(idle), [0]);
+        tree.file("card0/device/power/runtime_status", "suspended\n");
+        assert_eq!(reader.read(idle + 2 * SECOND), [0]);
+        // Awake again: still in the window, then read, and the counter
+        // from before the sleep is no baseline.
+        tree.file("card0/device/power/runtime_status", "active\n");
+        tree.file("card0/gt/gt0/rc6_residency_ms", "4000\n");
+        assert_eq!(reader.read(idle + WINDOW), [0]);
+        assert_eq!(reader.read(idle + WINDOW + MS), Vec::<i64>::new());
+        tree.file("card0/gt/gt0/rc6_residency_ms", "5000\n");
+        assert_eq!(reader.read(idle + WINDOW + MS + 2 * SECOND), [50]);
+    }
+
+    #[test]
+    fn nvidia_smi_does_not_run_in_an_idle_nvidia_cards_quiet_window() {
+        let tree = Tree::new();
+        tree.card("card0", "nvidia");
+        tree.power("card0", Some("auto"), Some(DELAY));
+        let busy = tree.0.join("busy");
+        let program = tree.counted_program(&format!(
+            "[ -f '{}' ] && {{ echo 30; exit 0; }}\necho 0",
+            busy.display()
+        ));
+        let mut reader = tree.reader(Some(program));
+        let start = Instant::now();
+        assert_eq!(reader.read(start), [0]);
+        for at in [2 * SECOND, 4 * SECOND, WINDOW] {
+            assert_eq!(reader.read(start + at), [0], "{at:?}");
+        }
+        assert_eq!(tree.runs(), 1);
+        fs::write(&busy, "").unwrap();
+        let back = start + WINDOW + MS;
+        assert_eq!(reader.read(back), [30]);
+        assert_eq!(reader.read(back + 2 * SECOND), [30]);
+        assert_eq!(tree.runs(), 3);
+        fs::remove_file(&busy).unwrap();
+        assert_eq!(reader.read(back + 4 * SECOND), [0]);
+        assert_eq!(reader.read(back + 6 * SECOND), [0]);
+        assert_eq!(tree.runs(), 4);
+    }
+
+    #[test]
+    fn nvidia_smi_runs_every_sample_unless_every_nvidia_card_can_rest() {
+        let tree = Tree::new();
+        tree.card("card0", "nvidia");
+        tree.power("card0", Some("auto"), Some(DELAY));
+        tree.card("card1", "nvidia");
+        tree.power("card1", Some("on"), Some(DELAY));
+        let program = tree.counted_program("echo 0; echo 0");
+        let mut reader = tree.reader(Some(program));
+        let start = Instant::now();
+        for sample in 0..4 {
+            assert_eq!(reader.read(start + sample * 2 * SECOND), [0, 0]);
+        }
+        assert_eq!(tree.runs(), 4);
+    }
+
+    #[test]
+    fn nvidia_smi_given_up_is_logged_once() {
+        let tree = Tree::new();
+        tree.card("card0", "nvidia");
+        let program = tree.counted_program("exit 1");
+        let (mut reader, lines) = tree.logged_reader(Some(program));
+        for _ in 1..NVIDIA_SMI_GIVE_UP {
+            reader.read(Instant::now());
+        }
+        assert_eq!(*lines.lock().unwrap(), Vec::<String>::new());
+        for _ in 0..3 {
+            reader.read(Instant::now());
+        }
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "gentle-shell-gpui: system monitor: nvidia-smi failed 3 times in a row and won't run again; NVIDIA GPUs are left out until the app restarts"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_card_of_an_unknown_driver_is_logged_once() {
+        let tree = Tree::new();
+        tree.card("card0", "amdgpu");
+        tree.file("card0/device/gpu_busy_percent", "12\n");
+        tree.card("card1", "nouveau");
+        tree.card("card2", "virtio_gpu");
+        let (mut reader, lines) = tree.logged_reader(None);
+        for _ in 0..3 {
+            assert_eq!(reader.read(Instant::now()), [12]);
+        }
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "gentle-shell-gpui: system monitor: no GPU reader for card1 (nouveau), card2 (virtio_gpu); left out"
+            ]
+        );
+    }
+
+    #[test]
+    fn readable_gpus_log_nothing() {
+        let tree = Tree::new();
+        tree.card("card0", "amdgpu");
+        tree.file("card0/device/gpu_busy_percent", "12\n");
+        tree.card("card1", "nvidia");
+        let program = tree.program("echo 7");
+        let (mut reader, lines) = tree.logged_reader(Some(program));
+        for _ in 0..NVIDIA_SMI_GIVE_UP + 1 {
+            assert_eq!(reader.read(Instant::now()), [12, 7]);
+        }
+        assert_eq!(*lines.lock().unwrap(), Vec::<String>::new());
     }
 
     #[test]

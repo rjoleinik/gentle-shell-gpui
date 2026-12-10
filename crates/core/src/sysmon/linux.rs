@@ -14,6 +14,12 @@
 //!   counter has moved this session; power saving switched off later in the
 //!   session can still read 100%.
 //! - NVIDIA (`nvidia`): one `nvidia-smi` line per GPU.
+//!
+//! Reading a card's value files (or running `nvidia-smi`) may count as
+//! using the GPU, so an idle card with runtime power management on is left
+//! alone long enough to suspend: see [`touch`].
+
+use std::time::Duration;
 
 /// Whether a `/sys/class/drm` entry is a card (`card0`), not one of its
 /// connectors (`card0-HDMI-A-1`) or a render node (`renderD128`).
@@ -55,6 +61,39 @@ impl Driver {
 /// idle and is left alone.
 pub fn suspended(runtime_status: &str) -> bool {
     runtime_status.trim() == "suspended"
+}
+
+/// How much longer than a card's autosuspend delay an idle card is left
+/// alone, so the kernel's timer (rounded up to a whole second on older
+/// kernels) and the suspend itself have time to happen.
+pub const QUIET_MARGIN: Duration = Duration::from_secs(1);
+
+/// Whether to read a card's value files (or run `nvidia-smi` for it) now.
+///
+/// A mitigation inferred from kernel behavior, unproven on hardware: those
+/// reads may refresh the device's last-busy time, so reading an awake card
+/// every couple of seconds could keep it from ever reaching its autosuspend
+/// delay. A card whose last reading (`last`) was idle (0), whose
+/// `device/power/control` reads `auto` and whose
+/// `device/power/autosuspend_delay_ms` is a delay of 0 or more is left
+/// alone until more than that delay plus [`QUIET_MARGIN`] has passed since
+/// it was last read (`since_touched`; `None` when it never was). Anything
+/// else (a busy card or one with no reading yet, `control` `on`, a file
+/// that can't be read, a negative delay, which means never) reads now.
+pub fn touch(
+    last: Option<i64>,
+    control: Option<&str>,
+    autosuspend_delay_ms: Option<&str>,
+    since_touched: Option<Duration>,
+) -> bool {
+    if last != Some(0) || control.map(str::trim) != Some("auto") {
+        return true;
+    }
+    let delay = autosuspend_delay_ms.and_then(|text| text.trim().parse::<i64>().ok());
+    let Some(delay) = delay.and_then(|ms| u64::try_from(ms).ok()) else {
+        return true;
+    };
+    since_touched.is_none_or(|since| since > Duration::from_millis(delay) + QUIET_MARGIN)
 }
 
 /// `amdgpu`'s `gpu_busy_percent`: a decimal integer and a newline.
@@ -169,6 +208,43 @@ mod tests {
             "",
         ] {
             assert!(!suspended(status), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn an_idle_card_with_autosuspend_is_left_alone_past_its_delay() {
+        let ms = Duration::from_millis;
+        let window = ms(5_000) + QUIET_MARGIN;
+        let quiet = |since| touch(Some(0), Some("auto\n"), Some("5000\n"), Some(since));
+        assert!(!quiet(ms(0)));
+        assert!(!quiet(ms(2_000)));
+        // Exactly at the delay, and at the delay plus the margin: still left
+        // alone; just past them: read.
+        assert!(!quiet(ms(5_000)));
+        assert!(!quiet(window));
+        assert!(quiet(window + ms(1)));
+        assert!(quiet(ms(60_000)));
+        // Never read yet: read now.
+        assert!(touch(Some(0), Some("auto"), Some("5000"), None));
+        // A delay of 0 leaves only the margin.
+        assert!(!touch(Some(0), Some("auto"), Some("0"), Some(QUIET_MARGIN)));
+        assert!(touch(Some(0), Some("auto"), Some("0"), Some(ms(2_000))));
+    }
+
+    #[test]
+    fn every_other_card_is_read_every_sample() {
+        let soon = Some(Duration::from_millis(2_000));
+        // Busy, or no reading yet.
+        assert!(touch(Some(1), Some("auto"), Some("5000"), soon));
+        assert!(touch(Some(100), Some("auto"), Some("5000"), soon));
+        assert!(touch(None, Some("auto"), Some("5000"), soon));
+        // Runtime power management off, or its state unreadable.
+        for control in [Some("on\n"), Some(""), Some("Auto"), None] {
+            assert!(touch(Some(0), control, Some("5000"), soon), "{control:?}");
+        }
+        // A negative delay (never autosuspends) or one that can't be read.
+        for delay in [Some("-1\n"), Some("-5000"), Some(""), Some("5s"), None] {
+            assert!(touch(Some(0), Some("auto"), delay, soon), "{delay:?}");
         }
     }
 

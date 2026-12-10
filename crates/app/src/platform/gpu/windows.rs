@@ -2,6 +2,8 @@
 //! counters (PDH), the numbers Task Manager shows. Turning the counter's
 //! instances into one value per GPU is `gentle_core::sysmon::pdh`.
 
+use std::time::Instant;
+
 use gentle_core::sysmon::pdh;
 use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
@@ -19,11 +21,19 @@ pub(super) struct Reader(Option<Query>);
 
 impl Reader {
     pub(super) fn open() -> Self {
-        Self(Query::open())
+        let query = Query::open();
+        if let Err(failed) = &query {
+            // Once: the reader is opened once and never retried.
+            eprintln!("gentle-shell-gpui: system monitor: {failed}; the GPU is left out");
+        }
+        Self(query.ok())
     }
 
     pub(super) fn read(&mut self) -> Vec<i64> {
-        self.0.as_mut().and_then(Query::read).unwrap_or_default()
+        let now = Instant::now();
+        (self.0.as_mut())
+            .and_then(|query| query.read(now))
+            .unwrap_or_default()
     }
 }
 
@@ -32,6 +42,8 @@ impl Reader {
 struct Query {
     query: PDH_HQUERY,
     counter: PDH_HCOUNTER,
+    /// When the counters were last collected: the start of the next rate.
+    collected: Instant,
 }
 
 // SAFETY: PDH handles aren't tied to the thread that opened them, and the
@@ -39,16 +51,19 @@ struct Query {
 unsafe impl Send for Query {}
 
 impl Query {
-    fn open() -> Option<Self> {
+    /// The open query, or what failed (for the log).
+    fn open() -> Result<Self, String> {
         let mut query = PDH_HQUERY::default();
         // SAFETY: no data source (the live system) and a writable handle.
-        if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) } != OK {
-            return None;
+        let opened = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
+        if opened != OK {
+            return Err(format!("PdhOpenQueryW failed (0x{opened:08X})"));
         }
         // From here `Drop` closes the query, whatever fails next.
         let mut this = Self {
             query,
             counter: PDH_HCOUNTER::default(),
+            collected: Instant::now(),
         };
         // The English name, so the path works on a localized Windows.
         // Microsoft's page for PdhAddEnglishCounterW says wildcards in the
@@ -70,22 +85,32 @@ impl Query {
             )
         };
         if added != OK {
-            return None;
+            return Err(format!(
+                "PdhAddEnglishCounterW for GPU Engine failed (0x{added:08X})"
+            ));
         }
-        // A rate needs two samples: this first one only sets the baseline,
-        // so the first `read` already has a value.
+        // A rate needs two samples: this first one only sets the baseline.
+        // A `read` gives values only once `pdh::MIN_INTERVAL` has passed
+        // since it, so the first value comes from the second sample.
         // SAFETY: a live query.
         unsafe { PdhCollectQueryData(this.query) };
-        Some(this)
+        this.collected = Instant::now();
+        Ok(this)
     }
 
     /// Each GPU's utilization since the previous sample; `None` when the
-    /// sample or its values couldn't be read.
-    fn read(&mut self) -> Option<Vec<i64>> {
+    /// sample or its values couldn't be read, or when too little time has
+    /// passed since the previous collection for a rate worth showing (then
+    /// nothing is collected, so that one stays the baseline).
+    fn read(&mut self, now: Instant) -> Option<Vec<i64>> {
+        if !pdh::long_enough(now.saturating_duration_since(self.collected)) {
+            return None;
+        }
         // SAFETY: a live query.
         if unsafe { PdhCollectQueryData(self.query) } != OK {
             return None;
         }
+        self.collected = now;
         // First ask how big the array is, then read it into a buffer of
         // that size. A size from a call that failed for being too small is
         // never reused.
