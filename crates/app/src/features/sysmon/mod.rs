@@ -137,3 +137,23 @@ impl Sampler {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Sampler;
+
+    /// The real machine through the real sampler: RAM from the first
+    /// sample, CPU only from the second (its usage is the change between
+    /// two refreshes).
+    #[test]
+    fn the_first_sample_has_ram_and_no_cpu_and_the_second_has_both() {
+        let mut sampler = Sampler::new();
+        let first = sampler.sample();
+        assert_eq!(first.cpu, None);
+        assert!(first.ram.is_some_and(|ram| ram <= 100), "{first:?}");
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        let second = sampler.sample();
+        assert!(second.cpu.is_some_and(|cpu| cpu <= 100), "{second:?}");
+        assert!(second.ram.is_some_and(|ram| ram <= 100), "{second:?}");
+    }
+}

@@ -1513,6 +1513,25 @@ pub(super) mod tests {
         assert_eq!(cx.debug_bounds("title-bar-actions"), Some(actions));
     }
 
+    #[gpui_kit::test]
+    fn the_system_monitor_chip_stays_when_the_profile_hides_the_bell(cx: &mut TestAppContext) {
+        let space = Space::new("A workspace".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 720., 1.);
+        cx.update(|_, cx| sysmon::start(cx));
+        read(full(100, 100, 100), &mut cx);
+        assert!(shown_whole("title-bar-bell", &mut cx).is_some());
+
+        // The layout profile hides the title bar's utilities, bell included.
+        workspace.update(&mut cx, |workspace, cx| {
+            workspace.layout_profiles.current_mut().title_utilities = false;
+            cx.notify();
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("title-bar-bell").is_none());
+        assert!(shown_whole("sysmon-chip", &mut cx).is_some());
+        assert!(shown_whole("title-bar-actions", &mut cx).is_some());
+    }
+
     #[test]
     fn drag_at_window_cap_preserves_saved_width() {
         // Tabs and Files both measure the pointer as a width from their outer

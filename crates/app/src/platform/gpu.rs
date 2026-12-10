@@ -113,3 +113,82 @@ mod imp {
         Vec::new()
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    /// Reads of the GPU in the leak check; a registry object left
+    /// unreleased adds a send right per read, so at least this many.
+    const READS: u64 = 2_000;
+    /// Send rights other tests' threads in this process may open meanwhile
+    /// (timers, windows): well above that noise, far below [`READS`].
+    const NOISE: u64 = 100;
+    /// `MACH_PORT_RIGHT_SEND`.
+    const RIGHT_SEND: u32 = 0;
+
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_port_names(
+            task: u32,
+            names: *mut *mut u32,
+            names_count: *mut u32,
+            types: *mut *mut u32,
+            types_count: *mut u32,
+        ) -> i32;
+        fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *mut u32) -> i32;
+        fn vm_deallocate(task: u32, address: usize, size: usize) -> i32;
+    }
+
+    /// Send-right references this task holds; each leaked IOKit object
+    /// holds one.
+    fn send_refs() -> u64 {
+        // SAFETY: reading the task's own port, set before `main`.
+        let task = unsafe { mach_task_self_ };
+        let (mut names, mut names_count) = (std::ptr::null_mut(), 0);
+        let (mut types, mut types_count) = (std::ptr::null_mut(), 0);
+        // SAFETY: every out-pointer is valid and writable.
+        let status = unsafe {
+            mach_port_names(
+                task,
+                &mut names,
+                &mut names_count,
+                &mut types,
+                &mut types_count,
+            )
+        };
+        assert_eq!(status, 0, "mach_port_names failed");
+        // SAFETY: the kernel returned `names_count` names at `names`.
+        let listed = unsafe { std::slice::from_raw_parts(names, names_count as usize) };
+        let refs = listed
+            .iter()
+            .map(|&name| {
+                let mut refs = 0;
+                // SAFETY: `refs` is writable; a name gone meanwhile only
+                // fails the call.
+                let status = unsafe { mach_port_get_refs(task, name, RIGHT_SEND, &mut refs) };
+                if status == 0 { u64::from(refs) } else { 0 }
+            })
+            .sum();
+        // Both arrays are the kernel's allocations, ours to give back.
+        for (array, count) in [(names, names_count), (types, types_count)] {
+            // SAFETY: an array mach_port_names allocated, freed once.
+            unsafe { vm_deallocate(task, array as usize, count as usize * size_of::<u32>()) };
+        }
+        refs
+    }
+
+    #[test]
+    fn reading_the_gpu_releases_every_registry_object() {
+        for value in super::utilization() {
+            assert!((0..=100).contains(&value), "{value}");
+        }
+        let before = send_refs();
+        for _ in 0..READS {
+            std::hint::black_box(super::utilization());
+        }
+        let after = send_refs();
+        assert!(
+            after <= before + NOISE,
+            "IOKit objects leaked: {before} send rights before, {after} after"
+        );
+    }
+}
