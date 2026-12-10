@@ -21,6 +21,17 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Whether `since_collected`, the time since the previous collection, is
 /// long enough for a read to give values. A read that isn't gives none and
 /// doesn't collect, so the baseline stays.
+/// `PDH_MORE_DATA`: the buffer is too small, which is the expected answer
+/// to the call that only asks for the array's size.
+pub const MORE_DATA: u32 = 0x8000_07D2;
+
+/// Whether a PDH call's `status` is a failure worth saying why the GPU is
+/// missing: anything but `ERROR_SUCCESS`, except [`MORE_DATA`] from the
+/// call that only asks for the size (`sizing`).
+pub fn failed(status: u32, sizing: bool) -> bool {
+    status != 0 && !(sizing && status == MORE_DATA)
+}
+
 pub fn long_enough(since_collected: Duration) -> bool {
     since_collected >= MIN_INTERVAL
 }
@@ -117,6 +128,20 @@ mod tests {
     use super::*;
 
     const A: (u32, u32) = (0, 0xD1B5);
+
+    #[test]
+    fn only_error_statuses_are_failures() {
+        // PDH_NO_DATA, PDH_INVALID_HANDLE, PDH_INVALID_DATA.
+        for status in [0x8000_07D5, 0xC000_0BBC, 0xC000_0BC6] {
+            assert!(failed(status, false), "{status:#X}");
+            assert!(failed(status, true), "{status:#X}");
+        }
+        assert!(!failed(0, false));
+        assert!(!failed(0, true));
+        // Too small is expected only from the call asking for the size.
+        assert!(!failed(MORE_DATA, true));
+        assert!(failed(MORE_DATA, false));
+    }
 
     #[test]
     fn a_read_needs_about_a_second_since_the_previous_collection() {

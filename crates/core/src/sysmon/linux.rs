@@ -232,6 +232,22 @@ mod tests {
     }
 
     #[test]
+    fn huge_values_and_surrounding_whitespace_are_fine() {
+        assert!(touch(
+            Some(0),
+            Some("auto"),
+            Some("9223372036854775807"),
+            Some(Duration::MAX)
+        ));
+        assert!(!touch(
+            Some(0),
+            Some(" auto \n"),
+            Some(" +5000 \n"),
+            Some(Duration::from_secs(6))
+        ));
+    }
+
+    #[test]
     fn every_other_card_is_read_every_sample() {
         let soon = Some(Duration::from_millis(2_000));
         // Busy, or no reading yet.

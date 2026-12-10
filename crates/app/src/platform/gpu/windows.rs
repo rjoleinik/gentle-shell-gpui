@@ -44,7 +44,12 @@ struct Query {
     counter: PDH_HCOUNTER,
     /// When the counters were last collected: the start of the next rate.
     collected: Instant,
+    /// Whether a failed read has been logged: once per session.
+    logged: bool,
 }
+
+// The pure check's copy of the status matches the bindings'.
+const _: () = assert!(pdh::MORE_DATA == PDH_MORE_DATA);
 
 // SAFETY: PDH handles aren't tied to the thread that opened them, and the
 // query is only used by its owner (the sampler), one call at a time.
@@ -64,6 +69,7 @@ impl Query {
             query,
             counter: PDH_HCOUNTER::default(),
             collected: Instant::now(),
+            logged: false,
         };
         // The English name, so the path works on a localized Windows.
         // Microsoft's page for PdhAddEnglishCounterW says wildcards in the
@@ -107,7 +113,8 @@ impl Query {
             return None;
         }
         // SAFETY: a live query.
-        if unsafe { PdhCollectQueryData(self.query) } != OK {
+        let collected = unsafe { PdhCollectQueryData(self.query) };
+        if self.failed("PdhCollectQueryData", collected, false) {
             return None;
         }
         self.collected = now;
@@ -119,7 +126,12 @@ impl Query {
         let sized = unsafe {
             PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, None)
         };
-        if sized != PDH_MORE_DATA || size == 0 {
+        // `ERROR_SUCCESS` here, or no size, means no items: no value, and
+        // nothing to log.
+        if self.failed("PdhGetFormattedCounterArrayW", sized, true)
+            || sized != PDH_MORE_DATA
+            || size == 0
+        {
             return None;
         }
         // `u64`s, so the items (pointers and doubles) are aligned.
@@ -135,7 +147,7 @@ impl Query {
                 Some(items),
             )
         };
-        if filled != OK {
+        if self.failed("PdhGetFormattedCounterArrayW", filled, false) {
             return None;
         }
         // SAFETY: PDH wrote `count` items at the start of `buffer`; their
@@ -157,6 +169,23 @@ impl Query {
         Some(pdh::adapters(
             values.iter().map(|(name, value)| (name.as_str(), *value)),
         ))
+    }
+}
+
+impl Query {
+    /// Whether `call` returned a failing `status` ([`pdh::failed`]); the
+    /// first such failure this session is logged, never another. Not run
+    /// on this project's macOS hosts: cross-compiled only.
+    fn failed(&mut self, call: &str, status: u32, sizing: bool) -> bool {
+        let failed = pdh::failed(status, sizing);
+        if failed && !self.logged {
+            self.logged = true;
+            eprintln!(
+                "gentle-shell-gpui: system monitor: {call} failed (0x{status:08X}); \
+                 no GPU value while it fails, and later failures aren't logged"
+            );
+        }
+        failed
     }
 }
 

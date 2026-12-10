@@ -1239,6 +1239,128 @@ echo '[N/A]'"#,
     }
 
     #[test]
+    fn an_idle_card_is_read_again_at_the_third_sample_when_ticks_run_late() {
+        // The sampler waits its 2 s after each sample, so ticks are a
+        // little over 2 s apart: the third is past the 6 s window.
+        let tree = Tree::new();
+        tree.card("card0", "amdgpu");
+        tree.power("card0", Some("auto"), Some(DELAY));
+        tree.file("card0/device/gpu_busy_percent", "0\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), [0]);
+        tree.file("card0/device/gpu_busy_percent", "40\n");
+        let tick = 2 * SECOND + 10 * MS;
+        assert_eq!(reader.read(start + tick), [0]);
+        assert_eq!(reader.read(start + 2 * tick), [0]);
+        assert_eq!(reader.read(start + 3 * tick), [40]);
+    }
+
+    #[test]
+    fn suspended_samples_do_not_extend_the_quiet_window() {
+        let tree = Tree::new();
+        tree.card("card0", "amdgpu");
+        tree.power("card0", Some("auto"), Some(DELAY));
+        tree.file("card0/device/gpu_busy_percent", "0\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), [0]);
+        tree.file("card0/device/power/runtime_status", "suspended\n");
+        tree.fifo("card0/device/gpu_busy_percent");
+        let mut reader = Some(reader);
+        for at in [2 * SECOND, 4 * SECOND, WINDOW + MS, 60 * SECOND] {
+            let (back, values) = read_off_thread(reader.take().unwrap(), start + at)
+                .expect("a value file was opened");
+            assert_eq!(values, [0], "{at:?}");
+            reader = Some(back);
+        }
+        let mut reader = reader.unwrap();
+        fs::remove_file(tree.root().join("card0/device/gpu_busy_percent")).unwrap();
+        tree.file("card0/device/gpu_busy_percent", "33\n");
+        tree.file("card0/device/power/runtime_status", "active\n");
+        assert_eq!(reader.read(start + 62 * SECOND), [33]);
+    }
+
+    #[test]
+    fn a_card_with_a_long_autosuspend_delay_shows_its_load_only_after_it() {
+        let tree = Tree::new();
+        tree.card("card0", "amdgpu");
+        tree.power("card0", Some("auto"), Some("3600000"));
+        tree.file("card0/device/gpu_busy_percent", "0\n");
+        let mut reader = tree.reader(None);
+        let start = Instant::now();
+        assert_eq!(reader.read(start), [0]);
+        tree.file("card0/device/gpu_busy_percent", "40\n");
+        let hour = Duration::from_secs(3600) + model::QUIET_MARGIN;
+        for at in [2 * SECOND, Duration::from_secs(1800), hour] {
+            assert_eq!(reader.read(start + at), [0], "{at:?}");
+        }
+        assert_eq!(reader.read(start + hour + MS), [40]);
+    }
+
+    #[test]
+    fn a_quiet_card_beside_a_busy_nvidia_one_lets_nvidia_smi_run() {
+        let tree = Tree::new();
+        tree.card("card0", "amdgpu");
+        tree.power("card0", Some("auto"), Some(DELAY));
+        tree.file("card0/device/gpu_busy_percent", "0\n");
+        tree.card("card1", "nvidia");
+        tree.power("card1", Some("auto"), Some(DELAY));
+        let program = tree.counted_program("echo 20");
+        let mut reader = tree.reader(Some(program));
+        let start = Instant::now();
+        for sample in 0..4 {
+            assert_eq!(
+                reader.read(start + sample * 2 * SECOND),
+                [0, 20],
+                "{sample}"
+            );
+        }
+        assert_eq!(tree.runs(), 4);
+    }
+
+    #[test]
+    fn nvidia_quiet_then_failing_is_given_up_and_logged_once() {
+        // Quiet skips count neither way; the give-up comes after the
+        // window and is logged once.
+        let tree = Tree::new();
+        tree.card("card0", "nvidia");
+        tree.power("card0", Some("auto"), Some(DELAY));
+        let bad = tree.0.join("bad");
+        let program =
+            tree.counted_program(&format!("[ -f '{}' ] && exit 1\necho 0", bad.display()));
+        let (mut reader, lines) = tree.logged_reader(Some(program));
+        let start = Instant::now();
+        assert_eq!(reader.read(start), [0]);
+        fs::write(&bad, "").unwrap();
+        for at in [2 * SECOND, 4 * SECOND, WINDOW] {
+            assert_eq!(reader.read(start + at), [0], "{at:?}");
+        }
+        assert_eq!(tree.runs(), 1);
+        for i in 0..6u32 {
+            assert_eq!(
+                reader.read(start + WINDOW + MS + i * 2 * SECOND),
+                Vec::<i64>::new()
+            );
+        }
+        assert_eq!(tree.runs(), 1 + NVIDIA_SMI_GIVE_UP as usize);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unknown_drivers_are_logged_once_per_session() {
+        // One that appears later isn't logged again.
+        let tree = Tree::new();
+        tree.card("card0", "nouveau");
+        let (mut reader, lines) = tree.logged_reader(None);
+        reader.read(Instant::now());
+        tree.card("card1", "virtio_gpu");
+        reader.read(Instant::now());
+        reader.read(Instant::now());
+        assert_eq!(lines.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn intel_with_no_elapsed_time_gives_no_value() {
         let tree = Tree::new();
         tree.card("card0", "i915");
