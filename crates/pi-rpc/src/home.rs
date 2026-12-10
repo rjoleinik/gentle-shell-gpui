@@ -2,11 +2,12 @@
 //! (gentle-pi `lib/gentle-shell-launcher.ts` `resolveHome`), plus the Pi
 //! package the launcher runs.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::file_cache::Stamp;
-use crate::launch::{LaunchSpec, extra_args, launcher_script};
+use crate::launch::{LaunchSpec, extra_args, find_program, launcher_script};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Homes {
@@ -298,21 +299,51 @@ fn locate(spec: &LaunchSpec) -> Located {
         };
     }
     let script = launcher_script(&spec.launcher);
-    let root = script.as_deref().and_then(gentle_pi_package_of);
+    let root = script
+        .as_deref()
+        .and_then(|script| package_named(script, "gentle-pi"));
     Located { script, root }
 }
 
 /// The package `script` belongs to, the nearest folder above it with a
-/// `package.json` (as Node scopes it), when that package is `gentle-pi`.
-fn gentle_pi_package_of(script: &Path) -> Option<PathBuf> {
+/// `package.json` (as Node scopes it), when that package is `name`.
+fn package_named(script: &Path, name: &str) -> Option<PathBuf> {
     let root = script
         .ancestors()
         .skip(1)
         .find(|dir| dir.join("package.json").is_file())?;
     let manifest = std::fs::read(root.join("package.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest).ok()?;
-    (manifest.get("name").and_then(serde_json::Value::as_str) == Some("gentle-pi"))
+    (manifest.get("name").and_then(serde_json::Value::as_str) == Some(name))
         .then(|| root.to_path_buf())
+}
+
+const PI_PACKAGE: &str = "@earendil-works/pi-coding-agent";
+
+/// The built Pi package `command` runs: Pi's CLI itself, a link to it, or an
+/// npm, pnpm or yarn shim that starts it ([`launcher_script`]).
+fn pi_package_of(command: &Path) -> Option<PathBuf> {
+    let package = package_named(&launcher_script(command)?, PI_PACKAGE)?;
+    package
+        .join("dist")
+        .join("index.js")
+        .is_file()
+        .then_some(package)
+}
+
+/// The command `GENTLE_SHELL_PI` names, found as the launcher spawns it: a
+/// path (relative to the launch's folder) or a name looked up on the PATH.
+fn pi_override_command(
+    value: &OsString,
+    cwd: &Path,
+    find_program: &impl Fn(&str) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let path = Path::new(value);
+    if path.components().count() > 1 {
+        Some(cwd.join(path))
+    } else {
+        find_program(&value.to_string_lossy())
+    }
 }
 
 /// Where Node looks for `@earendil-works/pi-coding-agent` from `gentle-pi`:
@@ -330,39 +361,80 @@ fn pi_candidates(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         })
 }
 
-/// The `@earendil-works/pi-coding-agent` package `gentle-pi` runs
-/// ([`gentle_pi_root`], [`pi_candidates`]). The error names the launcher and
-/// what was tried.
+/// The `@earendil-works/pi-coding-agent` package the launch runs, in the
+/// launcher's order (gentle-pi `resolvePiRuntime`): `GENTLE_SHELL_PI`, then
+/// the one beside `gentle-pi` ([`gentle_pi_root`], [`pi_candidates`]), then
+/// `pi` on the PATH. A self-contained or managed install runs only its own.
+/// The error names the launcher and what was tried.
 pub fn pi_package(spec: &LaunchSpec) -> anyhow::Result<PathBuf> {
+    // The launch's own environment wins over the app's, as it does for the child.
+    let pi_override = spec
+        .env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "GENTLE_SHELL_PI")
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var_os("GENTLE_SHELL_PI"));
+    pi_package_with(spec, pi_override, find_program)
+}
+
+fn pi_package_with(
+    spec: &LaunchSpec,
+    pi_override: Option<OsString>,
+    find_program: impl Fn(&str) -> Option<PathBuf>,
+) -> anyhow::Result<PathBuf> {
     let launcher = spec.launcher.display();
-    let located = locate(spec);
-    let Some(root) = located.root else {
-        return Err(match located.script {
-            Some(script) => anyhow::anyhow!(
-                "could not locate the Pi package: the launcher {launcher} runs {}, \
-                 which is not in a gentle-pi package",
-                script.display()
-            ),
-            None => anyhow::anyhow!(
-                "could not locate the Pi package: the launcher {launcher} is neither a \
-                 link to gentle-pi's bin/gentle-shell.mjs nor an npm, pnpm or yarn shim \
-                 that runs it"
-            ),
-        });
-    };
-    let mut tried = String::new();
-    for candidate in pi_candidates(&root) {
-        if candidate.join("dist").join("index.js").is_file() {
-            return Ok(candidate);
-        }
-        tried.push_str("\n  ");
-        tried.push_str(&candidate.to_string_lossy());
+    let own_pi_only = spec.bundled.is_some();
+    if !own_pi_only && let Some(pi) = pi_override.filter(|pi| !pi.is_empty()) {
+        // An override that names another Pi is never swapped for the adjacent one.
+        return pi_override_command(&pi, &spec.cwd, &find_program)
+            .as_deref()
+            .and_then(pi_package_of)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "could not locate the Pi package: GENTLE_SHELL_PI is {}, which is \
+                     neither a link to {PI_PACKAGE}'s CLI nor an npm, pnpm or yarn shim \
+                     that runs it",
+                    pi.to_string_lossy()
+                )
+            });
     }
-    Err(anyhow::anyhow!(
-        "could not locate the Pi package (@earendil-works/pi-coding-agent) for the \
-         launcher {launcher}, gentle-pi at {}; looked in:{tried}",
-        root.display()
-    ))
+    let located = locate(spec);
+    let mut tried = String::new();
+    if let Some(root) = &located.root {
+        for candidate in pi_candidates(root) {
+            if candidate.join("dist").join("index.js").is_file() {
+                return Ok(candidate);
+            }
+            tried.push_str("\n  ");
+            tried.push_str(&candidate.to_string_lossy());
+        }
+    }
+    if !own_pi_only && let Some(pi) = find_program("pi").as_deref().and_then(pi_package_of) {
+        return Ok(pi);
+    }
+    let path = if own_pi_only {
+        ""
+    } else {
+        ", and no pi on the PATH"
+    };
+    Err(match (located.root, located.script) {
+        (Some(root), _) => anyhow::anyhow!(
+            "could not locate the Pi package ({PI_PACKAGE}) for the launcher {launcher}, \
+             gentle-pi at {}{path}; looked in:{tried}",
+            root.display()
+        ),
+        (None, Some(script)) => anyhow::anyhow!(
+            "could not locate the Pi package: the launcher {launcher} runs {}, \
+             which is not in a gentle-pi package{path}",
+            script.display()
+        ),
+        (None, None) => anyhow::anyhow!(
+            "could not locate the Pi package: the launcher {launcher} is neither a \
+             link to gentle-pi's bin/gentle-shell.mjs nor an npm, pnpm or yarn shim \
+             that runs it{path}"
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -608,7 +680,13 @@ mod tests {
 
     /// `@earendil-works/pi-coding-agent` for `spec`, by its real path.
     fn found_pi(spec: &LaunchSpec) -> PathBuf {
-        dunce::canonicalize(pi_package(spec).unwrap()).unwrap()
+        dunce::canonicalize(pi_without_overrides(spec).unwrap()).unwrap()
+    }
+
+    /// [`pi_package`] with no `GENTLE_SHELL_PI` and no `pi` on the PATH,
+    /// whatever the machine running the tests has.
+    fn pi_without_overrides(spec: &LaunchSpec) -> anyhow::Result<PathBuf> {
+        pi_package_with(spec, None, |_| None)
     }
 
     /// A launch through `launcher` found on the PATH (npm, pnpm, yarn).
@@ -808,7 +886,7 @@ mod tests {
         // Not a link nor a shim.
         let other = root.join("gentle-shell.cmd");
         write(&other, "@echo off\r\necho hi\r\n");
-        let error = pi_package(&path_spec(other.clone()))
+        let error = pi_without_overrides(&path_spec(other.clone()))
             .unwrap_err()
             .to_string();
         assert!(error.contains(&other.display().to_string()), "{error}");
@@ -819,7 +897,9 @@ mod tests {
         write(&elsewhere.join("cli.js"), "");
         let shim = root.join("other.cmd");
         write(&shim, "@node \"%~dp0\\other\\cli.js\" %*\r\n");
-        let error = pi_package(&path_spec(shim)).unwrap_err().to_string();
+        let error = pi_without_overrides(&path_spec(shim))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("not in a gentle-pi package"), "{error}");
         // gentle-pi without Pi: every folder Node would look in is listed.
         let package = root.join("node_modules").join("gentle-pi");
@@ -829,10 +909,11 @@ mod tests {
             &shim,
             "& \"node$exe\"  \"$basedir/node_modules/gentle-pi/bin/gentle-shell.mjs\" $args\n",
         );
-        let error = pi_package(&path_spec(shim.clone()))
+        let error = pi_without_overrides(&path_spec(shim.clone()))
             .unwrap_err()
             .to_string();
         assert!(error.contains(&shim.display().to_string()), "{error}");
+        assert!(error.contains("no pi on the PATH"), "{error}");
         let real = dunce::canonicalize(&root).unwrap();
         for tried in [
             "node_modules/gentle-pi/node_modules/@earendil-works/pi-coding-agent",
@@ -843,6 +924,91 @@ mod tests {
                 .fold(real.clone(), |path, part| path.join(part));
             assert!(error.contains(&tried.display().to_string()), "{error}");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Issue #901: like the launcher, `GENTLE_SHELL_PI` wins over the Pi
+    /// beside gentle-pi, `pi` on the PATH stands in when there is none, and a
+    /// self-contained install runs only its own.
+    #[test]
+    fn pi_follows_the_launchers_order() {
+        let root = scratch("pi-order");
+        // gentle-pi with its own Pi, through npm's Windows shim.
+        let package = root.join("node_modules").join("gentle-pi");
+        gentle_pi_at(&package);
+        let adjacent = package
+            .join("node_modules")
+            .join("@earendil-works")
+            .join("pi-coding-agent");
+        pi_at(&adjacent);
+        write(
+            &root.join("gentle-shell.cmd"),
+            "@node \"%dp0%\\node_modules\\gentle-pi\\bin\\gentle-shell.mjs\" %*\r\n",
+        );
+        let mut spec = path_spec(root.join("gentle-shell.cmd"));
+        spec.cwd = root.clone();
+        // Another Pi, installed on its own with npm's shim.
+        let other = root
+            .join("other")
+            .join("node_modules")
+            .join("@earendil-works")
+            .join("pi-coding-agent");
+        write(
+            &other.join("package.json"),
+            r#"{"name":"@earendil-works/pi-coding-agent","bin":{"pi":"dist/cli.js"}}"#,
+        );
+        write(&other.join("dist").join("cli.js"), "#!/usr/bin/env node\n");
+        pi_at(&other);
+        let other_shim = root.join("other").join("pi.cmd");
+        write(
+            &other_shim,
+            "@node \"%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js\" %*\r\n",
+        );
+        let real = |path: &Path| dunce::canonicalize(path).unwrap();
+        let found = |pi: Option<&str>, on_path: Option<&Path>| {
+            let on_path = on_path.map(Path::to_path_buf);
+            pi_package_with(&spec, pi.map(OsString::from), move |name| {
+                (name == "pi").then(|| on_path.clone()).flatten()
+            })
+            .map(|pi| real(&pi))
+        };
+
+        assert_eq!(found(None, None).unwrap(), real(&adjacent));
+        assert_eq!(found(Some(""), None).unwrap(), real(&adjacent));
+        // An absolute path, one relative to the launch, or a name on the PATH.
+        let absolute = other_shim.to_string_lossy().into_owned();
+        for pi in [absolute.as_str(), "other/pi.cmd"] {
+            assert_eq!(found(Some(pi), None).unwrap(), real(&other), "{pi}");
+        }
+        assert_eq!(found(Some("pi"), Some(&other_shim)).unwrap(), real(&other));
+        // The adjacent Pi comes before the PATH one.
+        assert_eq!(found(None, Some(&other_shim)).unwrap(), real(&adjacent));
+        // An override that isn't a Pi package is an error, never the adjacent Pi.
+        let native = root.join("pi.exe");
+        write(&native, "MZ");
+        let error = found(Some(&native.to_string_lossy()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("GENTLE_SHELL_PI"), "{error}");
+        assert!(error.contains(&native.display().to_string()), "{error}");
+
+        // A self-contained install ignores both.
+        let bundled = LaunchSpec {
+            bundled: Some(crate::launch::BundledInstall {
+                node: root.join("node"),
+                package: package.clone(),
+                managed: false,
+            }),
+            ..spec.clone()
+        };
+        let pi = pi_package_with(&bundled, Some(other_shim.clone().into()), |_| {
+            Some(other_shim.clone())
+        })
+        .unwrap();
+        assert_eq!(real(&pi), real(&adjacent));
+
+        std::fs::remove_dir_all(&adjacent).unwrap();
+        assert_eq!(found(None, Some(&other_shim)).unwrap(), real(&other));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
