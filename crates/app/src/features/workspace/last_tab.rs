@@ -133,8 +133,14 @@ impl Workspace {
                             }),
                     ),
                 )
-                .ok_text(LastTabClose::CloseWorkspace.label())
-                .cancel_text(LastTabClose::KeepOpen.label())
+                .ok_text(language::text(
+                    cx,
+                    "settings.general.workspaces.choice_close_workspace",
+                ))
+                .cancel_text(language::text(
+                    cx,
+                    "settings.general.workspaces.choice_keep_open",
+                ))
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     if close_remember.get() {

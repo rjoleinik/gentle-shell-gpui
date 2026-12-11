@@ -515,6 +515,9 @@ pub enum Tone {
     Waiting,
     /// The agent stopped, failing.
     Error,
+    /// Asleep, with no agent of its own until the person uses it: quiet, and
+    /// never a warning.
+    Asleep,
     /// Idle, or only known from before the machine became unreachable.
     Quiet,
 }
@@ -529,16 +532,19 @@ pub struct SessionStatus {
 
 /// The status of a session its server last listed as `activity` since
 /// `since` (Unix ms), with `error` for a failure, and `restored` when the
-/// server brought it back after a restart and it hasn't run since.
+/// server brought it back after a restart and it hasn't run since;
+/// `hibernated` while it sleeps with no agent of its own.
 /// `last_seen` (Unix ms) is when the machine became unreachable, if it is:
 /// what it was doing is then only the last known, never shown as going on.
 /// `now` and the local `offset_secs` from UTC place the times. `None` for a
 /// host that doesn't say (an app's window).
+#[allow(clippy::too_many_arguments)]
 pub fn session_status(
     activity: Option<Activity>,
     since: Option<u64>,
     error: Option<&str>,
     restored: bool,
+    hibernated: bool,
     last_seen: Option<u64>,
     now: u64,
     offset_secs: i64,
@@ -556,11 +562,15 @@ pub fn session_status(
     };
     let failure = || format!("stopped: {}", error.unwrap_or("the agent ended"));
     if let Some(seen) = last_seen {
-        let was = match activity {
-            Activity::Working => "was working".to_string(),
-            Activity::Waiting => "was waiting for you".to_string(),
-            Activity::Idle => "idle".to_string(),
-            Activity::Error => failure(),
+        let was = if hibernated {
+            "asleep".to_string()
+        } else {
+            match activity {
+                Activity::Working => "was working".to_string(),
+                Activity::Waiting => "was waiting for you".to_string(),
+                Activity::Idle => "idle".to_string(),
+                Activity::Error => failure(),
+            }
         };
         let seen = format!("last seen {}", at(seen));
         return Some(SessionStatus {
@@ -572,6 +582,15 @@ pub fn session_status(
     let since = since
         .map(|ms| format!(" since {}", at(ms)))
         .unwrap_or_default();
+    // A session asleep is quiet, not an error: it stays listed until the
+    // person uses it, so it says what it is doing without a tone.
+    if hibernated {
+        return Some(SessionStatus {
+            short: "asleep".into(),
+            detail: format!("asleep{since}"),
+            tone: Tone::Asleep,
+        });
+    }
     Some(match activity {
         Activity::Working => SessionStatus {
             short: "working".into(),
@@ -1037,6 +1056,7 @@ mod tests {
                 Some(ten_min_ago),
                 None,
                 false,
+                false,
                 last_seen,
                 now,
                 offset,
@@ -1059,6 +1079,7 @@ mod tests {
             Some(Activity::Error),
             Some(ten_min_ago),
             Some("the agent exited with code 1"),
+            false,
             false,
             None,
             now,
@@ -1086,6 +1107,7 @@ mod tests {
             Some(ten_min_ago),
             None,
             true,
+            false,
             None,
             now,
             offset,
@@ -1102,8 +1124,53 @@ mod tests {
 
         // A host that doesn't say: nothing.
         assert_eq!(
-            session_status(None, None, None, false, None, now, offset),
+            session_status(None, None, None, false, false, None, now, offset),
             None
+        );
+    }
+
+    #[test]
+    fn a_session_asleep_says_so_quietly_until_it_wakes() {
+        // 2023-11-14 22:13:20 UTC; the reader is at UTC-6.
+        let now = 1_700_000_000_000;
+        let offset = -6 * 3600;
+        let ten_min_ago = now - 600_000;
+        // A server keeps it listed idle while it sleeps, and a restored one
+        // that slept is not the interrupted run a restart leaves.
+        let asleep = session_status(
+            Some(Activity::Idle),
+            Some(ten_min_ago),
+            None,
+            true,
+            true,
+            None,
+            now,
+            offset,
+        )
+        .unwrap();
+        assert_eq!(
+            (asleep.short.as_str(), asleep.tone),
+            ("asleep", Tone::Asleep)
+        );
+        assert_eq!(asleep.detail, "asleep since 4:03 p.m.");
+
+        // Its machine unreachable: what it was doing when last seen.
+        let gone = session_status(
+            Some(Activity::Idle),
+            Some(ten_min_ago),
+            None,
+            false,
+            true,
+            Some(now - 60_000),
+            now,
+            offset,
+        )
+        .unwrap();
+        assert_eq!(gone.tone, Tone::Quiet);
+        assert_eq!(gone.short, "last seen 4:12 p.m.");
+        assert_eq!(
+            gone.detail,
+            "asleep · last seen 4:12 p.m.; the machine is unreachable"
         );
     }
 

@@ -68,28 +68,84 @@ mod imp {
     use super::Power;
 
     /// The firmware's power-saver profile (what GNOME and KDE's power
-    /// profiles set) means saving power; a battery that's discharging means
-    /// no mains power.
+    /// profiles set) means saving power; a system battery that's
+    /// discharging means no mains power.
     pub fn current() -> Power {
         let profile = std::fs::read_to_string("/sys/firmware/acpi/platform_profile");
         if profile.is_ok_and(|p| p.trim() == "low-power") {
             return Power::Saving;
         }
-        let Ok(supplies) = std::fs::read_dir("/sys/class/power_supply") else {
-            return Power::Plugged;
+        if discharging(std::path::Path::new("/sys/class/power_supply")) {
+            Power::Battery
+        } else {
+            Power::Plugged
+        }
+    }
+
+    /// Whether a battery that powers the machine is discharging, among the
+    /// supplies in `dir`. A wireless mouse's or keyboard's battery (scope
+    /// `Device`) is always discharging and says nothing about mains power:
+    /// counting it slowed every scene on a desktop with one.
+    fn discharging(dir: &std::path::Path) -> bool {
+        let Ok(supplies) = std::fs::read_dir(dir) else {
+            return false;
         };
         let read = |dir: &std::path::Path, file: &str| {
             std::fs::read_to_string(dir.join(file)).map(|s| s.trim().to_string())
         };
-        let discharging = supplies.flatten().any(|supply| {
+        supplies.flatten().any(|supply| {
             let dir = supply.path();
             read(&dir, "type").is_ok_and(|t| t == "Battery")
+                && !read(&dir, "scope").is_ok_and(|s| s == "Device")
                 && read(&dir, "status").is_ok_and(|s| s == "Discharging")
-        });
-        if discharging {
-            Power::Battery
-        } else {
-            Power::Plugged
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::discharging;
+
+        fn supply(root: &std::path::Path, name: &str, files: &[(&str, &str)]) {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, value) in files {
+                std::fs::write(dir.join(file), format!("{value}\n")).unwrap();
+            }
+        }
+
+        #[test]
+        fn a_peripheral_battery_is_not_the_machine_running_on_battery() {
+            let root = std::env::temp_dir().join(format!(
+                "gentle-power-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            // A desktop: mains, and a wireless mouse running on its battery.
+            supply(&root, "AC", &[("type", "Mains"), ("online", "1")]);
+            let mouse = [
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("status", "Discharging"),
+            ];
+            supply(&root, "hidpp_battery_0", &mouse);
+            assert!(!discharging(&root));
+            // A laptop's own battery (no scope file) charging, then unplugged.
+            supply(
+                &root,
+                "BAT0",
+                &[("type", "Battery"), ("status", "Charging")],
+            );
+            assert!(!discharging(&root));
+            supply(
+                &root,
+                "BAT0",
+                &[("type", "Battery"), ("status", "Discharging")],
+            );
+            assert!(discharging(&root));
+            let _ = std::fs::remove_dir_all(root);
         }
     }
 }

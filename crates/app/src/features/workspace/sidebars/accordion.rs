@@ -88,13 +88,15 @@ impl Workspace {
         }
         let elsewhere = self.other_folders_group(&detached, cx);
         let machines = self.machines_section(cx);
-        if searching && matches == 0 && elsewhere.is_none() && machines.is_none() {
+        let bots = self.bots_sidebar(gentle_core::remote_machines::THIS_MACHINE, &query, cx);
+        if searching && matches == 0 && elsewhere.is_none() && machines.is_none() && bots.is_none()
+        {
             list = list.child(Self::quiet_row(
                 language::text(cx, "workspace.sidebar.no_match"),
                 0.,
             ));
         }
-        list = list.children(elsewhere).children(machines);
+        list = list.children(elsewhere).children(bots).children(machines);
         v_flex()
             .size_full()
             .pt_2()

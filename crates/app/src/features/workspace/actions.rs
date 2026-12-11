@@ -76,14 +76,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_relay_session(action.0.clone(), false, window, cx);
+    }
+
+    pub(super) fn open_relay_session(
+        &mut self,
+        at: crate::features::remote::SessionRef,
+        attach_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A session already followed by a tab shows that tab: a second one
         // would be refused by its machine.
-        if let Some(pane) = self.remote_session_pane(&action.0.machine, &action.0.session, cx) {
+        if let Some(pane) = self.remote_session_pane(&at.machine, &at.session, cx) {
             self.close_overlay(window, cx);
             self.reveal_pane(pane, window, cx);
             return;
         }
-        let at = action.0.clone();
         let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
         let listed_cwd = here
             .then(|| {
@@ -108,14 +117,14 @@ impl Workspace {
         if self.ask_for_workspace(window, cx) {
             return;
         }
-        let root = self.root();
-        let (session, cwd) = if here {
-            let cwd = listed_cwd.map_or(root, PathBuf::from);
-            let session = cx.new(|cx| SessionView::new_served(cwd.clone(), at.session, window, cx));
-            (session, cwd)
+        let cwd = listed_cwd.map_or_else(|| self.root(), PathBuf::from);
+        let session = if here && !attach_only {
+            cx.new(|cx| SessionView::new_served(cwd.clone(), at.session, window, cx))
         } else {
-            let session = cx.new(|cx| SessionView::new_remote(root.clone(), at, window, cx));
-            (session, root)
+            // An assignment is already bound to this exact server session.
+            // Use the ordinary attach path even on this machine: a local
+            // launch tab can start a different agent if its listing is stale.
+            cx.new(|cx| SessionView::new_remote(cwd.clone(), at, window, cx))
         };
         let pane = self.agent_pane(session, cwd, None, window, cx);
         self.close_overlay(window, cx);
@@ -236,9 +245,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The agent pane's focus handle is its composer; for other pane kinds
-        // this still focuses the active pane.
+        // For other pane kinds this focuses the active pane.
         self.focus_active(window, cx);
+        // An agent hands the keyboard to a waiting question; this asks for
+        // its composer, the pane's own handle.
+        if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id))
+            && let Some(session) = &pane.session
+            && session.read(cx).keyboard_target(cx).is_focused(window)
+        {
+            pane.item.focus.focus(window, cx);
+        }
     }
 
     pub(super) fn on_focus_files(

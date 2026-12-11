@@ -50,6 +50,57 @@ impl Alert {
     }
 }
 
+/// The bundled tones the Notifications selector can choose. A typed value
+/// keeps an unknown `builtin:` id out of both the file and the Desktop store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltInTone {
+    Success,
+    Error,
+    Attention,
+}
+
+impl BuiltInTone {
+    pub const ALL: [BuiltInTone; 3] = [
+        BuiltInTone::Success,
+        BuiltInTone::Error,
+        BuiltInTone::Attention,
+    ];
+
+    pub fn sound(self) -> &'static str {
+        match self {
+            BuiltInTone::Success => "builtin:success",
+            BuiltInTone::Error => "builtin:error",
+            BuiltInTone::Attention => "builtin:attention",
+        }
+    }
+
+    pub fn from_sound(sound: &str) -> Option<Self> {
+        match sound {
+            "builtin:success" => Some(BuiltInTone::Success),
+            "builtin:error" => Some(BuiltInTone::Error),
+            "builtin:attention" => Some(BuiltInTone::Attention),
+            _ => None,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            BuiltInTone::Success => "settings.notifications.tone_success",
+            BuiltInTone::Error => "settings.notifications.tone_error",
+            BuiltInTone::Attention => "settings.notifications.tone_attention",
+        }
+    }
+}
+
+/// What an alert's selector shows. `Custom` covers both the file's `file:`
+/// path and the Desktop store's path-free [`FILE_MARKER`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertSound {
+    Off,
+    BuiltIn(BuiltInTone),
+    Custom,
+}
+
 pub const SCHEMA: &str = "gentle-shell.notifications/v1";
 /// `lib/context-threshold.ts`: fixed, not part of notifications.json.
 pub const CONTEXT_HIGH_PERCENT: f64 = 90.;
@@ -71,7 +122,6 @@ const EVENTS: [&str; 15] = [
     "subagent.timed_out",
     "context.high",
 ];
-const BUILTINS: [&str; 3] = ["success", "error", "attention"];
 
 /// `NOTIFICATION_PRIORITY`: belongs to the event, never the sound.
 fn priority(event: &str) -> u8 {
@@ -150,8 +200,8 @@ fn valid_sound(value: &Value, windows: bool, marker: bool) -> bool {
     if marker && sound == FILE_MARKER {
         return true;
     }
-    if let Some(id) = sound.strip_prefix("builtin:") {
-        return BUILTINS.contains(&id);
+    if sound.starts_with("builtin:") {
+        return BuiltInTone::from_sound(sound).is_some();
     }
     let Some(path) = sound.strip_prefix("file:") else {
         return false;
@@ -223,7 +273,34 @@ pub struct Policy {
     pub value: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestBlock {
+    /// The file is not usable, so the real player would use the silent preset.
+    FileMissing,
+    FileInvalid,
+    FileUnreadable,
+    /// The master switch is off.
+    SoundsOff,
+    /// This alert has no sound.
+    AlertOff,
+}
+
 impl Policy {
+    /// Why a Test cannot play `alert`. File state comes first: a missing or
+    /// invalid file also reads as `enabled: false`, but the file is the cause.
+    pub fn test_block(&self, alert: Alert) -> Option<TestBlock> {
+        match self.state {
+            FileState::Missing => return Some(TestBlock::FileMissing),
+            FileState::Invalid => return Some(TestBlock::FileInvalid),
+            FileState::Unreadable => return Some(TestBlock::FileUnreadable),
+            FileState::Valid => {}
+        }
+        if !self.enabled() {
+            return Some(TestBlock::SoundsOff);
+        }
+        self.sound(alert).is_none().then_some(TestBlock::AlertOff)
+    }
+
     pub fn from_read(file: PathBuf, read: std::io::Result<String>) -> Self {
         let (state, value) = match read {
             Ok(raw) => match parse(&raw, cfg!(windows)) {
@@ -271,6 +348,17 @@ impl Policy {
         self.value["audio"]["events"][alert.event()].as_str()
     }
 
+    /// What the alert's tone selector shows: off, one bundled tone, or a
+    /// custom file (including the Desktop store's path-free marker).
+    pub fn alert_sound(&self, alert: Alert) -> AlertSound {
+        match self.sound(alert) {
+            None => AlertSound::Off,
+            Some(sound) => BuiltInTone::from_sound(sound)
+                .map(AlertSound::BuiltIn)
+                .unwrap_or(AlertSound::Custom),
+        }
+    }
+
     /// Whether `alert` plays: the master switch and its event's sound.
     pub fn plays(&self, alert: Alert) -> bool {
         self.enabled() && self.sound(alert).is_some()
@@ -305,6 +393,9 @@ impl Policy {
                     Value::Null
                 };
             }
+            Change::Tone(alert, tone) => {
+                value["audio"]["events"][alert.event()] = tone.sound().into();
+            }
         }
         value
     }
@@ -321,10 +412,30 @@ impl Policy {
     }
 }
 
+/// The first non-empty player-output line, trimmed to 200 Unicode scalar
+/// values. Error details stay readable without filling the settings section.
+pub fn player_error_line(output: &str) -> &str {
+    const LIMIT: usize = 200;
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| {
+            line.char_indices()
+                .nth(LIMIT)
+                .map(|(end, _)| &line[..end])
+                .unwrap_or(line)
+        })
+        .unwrap_or("")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     Enabled(bool),
     Event(Alert, bool),
+    /// Explicitly replace one alert's sound with a bundled tone. Other
+    /// changes keep a custom file; only this user choice replaces it.
+    Tone(Alert, BuiltInTone),
 }
 
 #[cfg(test)]
@@ -444,6 +555,64 @@ mod tests {
     }
 
     #[test]
+    fn player_error_uses_the_first_non_empty_line_and_a_unicode_safe_limit() {
+        assert_eq!(
+            player_error_line("\n  \n  first line  \nsecond"),
+            "first line"
+        );
+        assert_eq!(player_error_line(" \n\t\n"), "");
+        let long = "ñ".repeat(201);
+        assert_eq!(player_error_line(&long), "ñ".repeat(200));
+        let exact = "a".repeat(200);
+        assert_eq!(player_error_line(&exact), exact);
+    }
+
+    #[test]
+    fn test_reports_the_file_state_before_the_silent_default_preset() {
+        for (state, read, expected) in [
+            (
+                FileState::Missing,
+                Err(std::io::ErrorKind::NotFound.into()),
+                TestBlock::FileMissing,
+            ),
+            (
+                FileState::Invalid,
+                Ok("not json".into()),
+                TestBlock::FileInvalid,
+            ),
+            (
+                FileState::Unreadable,
+                Err(std::io::ErrorKind::PermissionDenied.into()),
+                TestBlock::FileUnreadable,
+            ),
+        ] {
+            let policy = Policy::from_read(PathBuf::from("notifications.json"), read);
+            assert_eq!(policy.state, state);
+            assert!(!policy.enabled());
+            for alert in Alert::ALL {
+                assert_eq!(policy.test_block(alert), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn test_distinguishes_master_off_from_an_alert_without_a_sound() {
+        let off = policy_of(&file_with(false, json!({})));
+        assert_eq!(off.test_block(Alert::TurnEnded), Some(TestBlock::SoundsOff));
+
+        let on = policy_of(&file_with(true, json!({})));
+        for alert in Alert::ALL {
+            assert_eq!(on.test_block(alert), Some(TestBlock::AlertOff));
+        }
+        let ready = policy_of(&file_with(
+            true,
+            json!({"agent.completed": "builtin:success"}),
+        ));
+        assert_eq!(ready.test_block(Alert::TurnEnded), None);
+        assert_eq!(ready.test_block(Alert::NeedsYou), Some(TestBlock::AlertOff));
+    }
+
+    #[test]
     fn partial_events_are_silent_not_merged() {
         let p = policy_of(&file_with(
             true,
@@ -507,6 +676,129 @@ mod tests {
         assert!(!valid_sound(&json!("file:C:a.wav"), true, false));
         assert!(!valid_sound(&json!("file:C:\\a:b.wav"), true, false));
         assert!(!valid_sound(&json!("file://a.wav"), false, false));
+    }
+
+    #[test]
+    fn alert_sound_distinguishes_built_in_custom_and_off() {
+        let p = policy_of(&file_with(
+            true,
+            json!({
+                "agent.completed": "builtin:success",
+                "agent.attention": sound_file("attention.wav"),
+                "context.high": null
+            }),
+        ));
+        assert_eq!(
+            p.alert_sound(Alert::TurnEnded),
+            AlertSound::BuiltIn(BuiltInTone::Success)
+        );
+        assert_eq!(p.alert_sound(Alert::NeedsYou), AlertSound::Custom);
+        assert_eq!(p.alert_sound(Alert::ContextHigh), AlertSound::Off);
+
+        let read = json!({
+            "enabled": true,
+            "audio": {
+                "backend": "auto",
+                "minimumIntervalMs": 1000,
+                "coalesceWindowMs": 300,
+                "events": { "agent.completed": FILE_MARKER }
+            }
+        });
+        let stored = Policy::from_store(PathBuf::from("n.json"), FileState::Valid, Some(&read));
+        assert_eq!(stored.alert_sound(Alert::TurnEnded), AlertSound::Custom);
+        assert_eq!(stored.alert_sound(Alert::NeedsYou), AlertSound::Off);
+        assert_eq!(BuiltInTone::from_sound("builtin:unknown"), None);
+    }
+
+    #[test]
+    fn built_in_tone_changes_the_file_and_still_validates() {
+        let raw = file_with(
+            true,
+            json!({
+                "agent.completed": sound_file("done.wav"),
+                "agent.attention": "builtin:error",
+                "subagent.failed": "builtin:error"
+            }),
+        );
+        let p = policy_of(&raw);
+        for alert in Alert::ALL {
+            for tone in BuiltInTone::ALL {
+                let changed = p.changed(Change::Tone(alert, tone));
+                assert_eq!(changed["audio"]["events"][alert.event()], tone.sound());
+                assert_eq!(
+                    changed["audio"]["events"]["subagent.failed"],
+                    "builtin:error"
+                );
+                assert_eq!(changed["enabled"], true);
+                assert_eq!(
+                    parse(&changed.to_string(), cfg!(windows)),
+                    Some(changed.clone())
+                );
+            }
+        }
+        // Explicit selection replaces this alert's custom file, and nothing else.
+        let changed = p.changed(Change::Tone(Alert::TurnEnded, BuiltInTone::Attention));
+        assert_eq!(
+            changed["audio"]["events"]["agent.completed"],
+            "builtin:attention"
+        );
+        assert_eq!(
+            changed["audio"]["events"]["agent.attention"],
+            "builtin:error"
+        );
+
+        // An unusable file becomes the preset plus the chosen tone.
+        let replaced = policy_of("{").changed(Change::Tone(Alert::NeedsYou, BuiltInTone::Error));
+        assert_eq!(
+            replaced["audio"]["events"]["agent.attention"],
+            "builtin:error"
+        );
+        assert!(parse(&replaced.to_string(), cfg!(windows)).is_some());
+    }
+
+    #[test]
+    fn built_in_tone_changes_the_store_and_keeps_other_custom_sounds() {
+        let read = json!({
+            "enabled": true,
+            "audio": {
+                "backend": "auto",
+                "minimumIntervalMs": 1000,
+                "coalesceWindowMs": 300,
+                "events": {
+                    "agent.completed": "file",
+                    "agent.attention": "builtin:attention",
+                    "context.high": null
+                }
+            }
+        });
+        let p = Policy::from_store(PathBuf::from("n.json"), FileState::Valid, Some(&read));
+        let data = p.store_data(Change::Tone(Alert::NeedsYou, BuiltInTone::Success));
+        assert!(data.get("schema").is_none());
+        assert_eq!(
+            data["audio"]["events"]["agent.attention"],
+            "builtin:success"
+        );
+        assert_eq!(data["audio"]["events"]["agent.completed"], FILE_MARKER);
+        assert_eq!(data["audio"]["events"]["context.high"], Value::Null);
+        let round_trip = Policy::from_store(PathBuf::from("n.json"), FileState::Valid, Some(&data));
+        assert_eq!(round_trip.state, FileState::Valid);
+        assert_eq!(
+            round_trip.alert_sound(Alert::NeedsYou),
+            AlertSound::BuiltIn(BuiltInTone::Success)
+        );
+        assert_eq!(round_trip.alert_sound(Alert::TurnEnded), AlertSound::Custom);
+
+        // Other changes still preserve a custom sound on a different alert.
+        for change in [
+            Change::Enabled(false),
+            Change::Event(Alert::TurnEnded, true),
+            Change::Tone(Alert::NeedsYou, BuiltInTone::Error),
+        ] {
+            assert_eq!(
+                p.store_data(change)["audio"]["events"]["agent.completed"],
+                FILE_MARKER
+            );
+        }
     }
 
     #[test]

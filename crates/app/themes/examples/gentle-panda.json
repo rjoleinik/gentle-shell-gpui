@@ -1,0 +1,16 @@
+{
+  "name": "Gentle Panda",
+  "bg": "#06080f",
+  "text": "#f3f6f9",
+  "accent": "#7fb4ca",
+  "background": {
+    "scene": "gentle-panda",
+    "sky": [
+      "#05070d",
+      "#0d1022",
+      "#1c1838"
+    ],
+    "speed": 1,
+    "veil": 0.35
+  }
+}

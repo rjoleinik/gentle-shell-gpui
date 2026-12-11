@@ -33,18 +33,20 @@ impl StepKind {
         }
     }
 
-    /// `count` steps of this kind, in words: "Read 2 files", "Ran 1 command".
-    pub fn label(self, count: usize) -> String {
-        let (verb, one, many) = match self {
-            Self::Read => ("Read", "file", "files"),
-            Self::Search => ("Searched", "time", "times"),
-            Self::Edit => ("Edited", "file", "files"),
-            Self::Command => ("Ran", "command", "commands"),
-            Self::Delegate => ("Delegated", "task", "tasks"),
-            Self::Web => ("Fetched", "page", "pages"),
-            Self::Other => ("Used", "tool", "tools"),
+    /// The catalog key naming `count` steps of this kind: the singular text
+    /// for one, the plural otherwise. Each says where the count goes, so the
+    /// sentence reads the way the language says it ("Read 2 files").
+    pub fn label_key(self, count: usize) -> &'static str {
+        let (one, other) = match self {
+            Self::Read => ("session.steps.read.one", "session.steps.read.other"),
+            Self::Search => ("session.steps.search.one", "session.steps.search.other"),
+            Self::Edit => ("session.steps.edit.one", "session.steps.edit.other"),
+            Self::Command => ("session.steps.command.one", "session.steps.command.other"),
+            Self::Delegate => ("session.steps.delegate.one", "session.steps.delegate.other"),
+            Self::Web => ("session.steps.web.one", "session.steps.web.other"),
+            Self::Other => ("session.steps.tool.one", "session.steps.tool.other"),
         };
-        format!("{verb} {count} {}", if count == 1 { one } else { many })
+        if count == 1 { one } else { other }
     }
 }
 
@@ -268,18 +270,62 @@ mod tests {
         );
     }
 
+    const KINDS: [StepKind; 7] = [
+        StepKind::Read,
+        StepKind::Search,
+        StepKind::Edit,
+        StepKind::Command,
+        StepKind::Delegate,
+        StepKind::Web,
+        StepKind::Other,
+    ];
+
+    /// The label `code` gives `count` steps of this kind: the key the count
+    /// picks, filled in as the app fills it.
+    fn label_in(
+        catalog: &crate::locale::Catalog,
+        code: &str,
+        kind: StepKind,
+        count: usize,
+    ) -> String {
+        catalog
+            .text(code, kind.label_key(count))
+            .replace("{}", &count.to_string())
+    }
+
     #[test]
     fn labels_read_as_sentences() {
-        assert_eq!(StepKind::Read.label(2), "Read 2 files");
-        assert_eq!(StepKind::Read.label(1), "Read 1 file");
-        assert_eq!(StepKind::Search.label(3), "Searched 3 times");
-        assert_eq!(StepKind::Search.label(1), "Searched 1 time");
-        assert_eq!(StepKind::Edit.label(1), "Edited 1 file");
-        assert_eq!(StepKind::Command.label(4), "Ran 4 commands");
-        assert_eq!(StepKind::Command.label(1), "Ran 1 command");
-        assert_eq!(StepKind::Delegate.label(2), "Delegated 2 tasks");
-        assert_eq!(StepKind::Web.label(1), "Fetched 1 page");
-        assert_eq!(StepKind::Other.label(2), "Used 2 tools");
+        let catalog = crate::locale::Catalog::builtin();
+        let label =
+            |kind: StepKind, count: usize| label_in(&catalog, crate::locale::DEFAULT, kind, count);
+        assert_eq!(label(StepKind::Read, 2), "Read 2 files");
+        assert_eq!(label(StepKind::Read, 1), "Read 1 file");
+        assert_eq!(label(StepKind::Search, 3), "Searched 3 times");
+        assert_eq!(label(StepKind::Search, 1), "Searched 1 time");
+        assert_eq!(label(StepKind::Edit, 1), "Edited 1 file");
+        assert_eq!(label(StepKind::Command, 4), "Ran 4 commands");
+        assert_eq!(label(StepKind::Command, 1), "Ran 1 command");
+        assert_eq!(label(StepKind::Delegate, 2), "Delegated 2 tasks");
+        assert_eq!(label(StepKind::Web, 1), "Fetched 1 page");
+        assert_eq!(label(StepKind::Other, 2), "Used 2 tools");
+    }
+
+    #[test]
+    fn every_step_kind_counts_in_every_language_instead_of_showing_its_key() {
+        let catalog = crate::locale::Catalog::builtin();
+        for language in crate::locale::LANGUAGES {
+            for kind in KINDS {
+                for count in [1, 2] {
+                    let key = kind.label_key(count);
+                    assert_ne!(
+                        catalog.text(language.code(), key),
+                        key,
+                        "`{key}` in `{}`",
+                        language.code()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

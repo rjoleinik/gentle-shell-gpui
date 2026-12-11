@@ -15,6 +15,11 @@ rules:
       # comment reaches the script only through environment variables, and
       # its token can write issues and nothing else.
       - issue-claims.yml
+      # Deleting a spam comment needs a token that can write issues, which
+      # only `issue_comment` and `issues` give on a stranger's comment. The
+      # job runs only the default branch's comment_guard.py, never a pull
+      # request's code, and the script reads the comment from the event file.
+      - comment-guard.yml
       # `/solve` merges a pull request with the owner's token (`SOLVE_TOKEN`),
       # and only `issue_comment` reaches fork PRs with secrets. Every job
       # checks out the default branch, never the PR, runs only main's

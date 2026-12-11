@@ -575,6 +575,18 @@ impl SettingsView {
                             }),
                     ),
             ))
+            .child(setting(
+                language::text(cx, "settings.appearance.theme.animate_working"),
+                Some(language::text(cx, "settings.appearance.theme.animate_working_hint").into()),
+                switch(
+                    "animate-working",
+                    backdrop::animate_while_working(cx),
+                    cx.listener(|_, on: &bool, _, cx| {
+                        backdrop::set_animate_while_working(*on, cx);
+                        cx.notify();
+                    }),
+                ),
+            ))
         })
         // Always offered: it covers Agent UI motion too, not only scenes.
         .child(setting(

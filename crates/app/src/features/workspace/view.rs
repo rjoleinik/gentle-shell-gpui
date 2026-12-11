@@ -26,6 +26,34 @@ impl Workspace {
             .any(|id| self.panes.get(id).is_some_and(|p| p.running))
     }
 
+    /// A pane's session is listed asleep on its own machine, local or remote.
+    pub(super) fn pane_asleep(&self, id: PaneId, cx: &App) -> bool {
+        self.panes
+            .get(&id)
+            .and_then(|pane| pane.session.as_ref())
+            .is_some_and(|session| session.read(cx).listed_asleep(cx))
+    }
+
+    /// The sleep mark shared by horizontal tabs and the workspace navigator.
+    pub(super) fn tab_asleep(&self, tab: &Tab, cx: &App) -> bool {
+        match &tab.state {
+            TabState::Built { tree, .. } => {
+                tree.leaves().into_iter().any(|id| self.pane_asleep(id, cx))
+            }
+            TabState::Unbuilt(_) => tab
+                .state
+                .saved_focused()
+                .and_then(|pane| pane.served.as_deref())
+                .is_some_and(|id| {
+                    crate::features::remote::asleep(
+                        gentle_core::remote_machines::THIS_MACHINE,
+                        id,
+                        cx,
+                    )
+                }),
+        }
+    }
+
     /// What the agents of `space` do. A tab not built yet has no
     /// panes, so it counts as idle.
     pub(super) fn space_activity(&self, space: &Space) -> Activity {
@@ -60,10 +88,13 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    /// The shown workspace's chip; none while no workspace is open.
-    pub(super) fn render_workspace_chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let space = self.space()?;
-        let name = space.name.clone();
+    /// The workspace and machine selector stays available with no workspace open.
+    pub(super) fn render_workspace_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let space = self.space();
+        let name = space.map_or_else(
+            || language::text(cx, "workspace.chip.empty"),
+            |space| space.name.clone(),
+        );
         // Agents in the other workspaces: a dot here, details in the switcher.
         let elsewhere = self.elsewhere_activity();
         let (tip, dot) = if elsewhere.needs_you > 0 {
@@ -79,38 +110,43 @@ impl Workspace {
         } else {
             (language::text(cx, "workspace.chip.switch"), None)
         };
-        let tip = ui::with_action_keys(&tip, &OpenWorkspaces, None, cx);
-        Some(
-            h_flex()
-                .id("workspace-chip")
-                .h(rems(TITLE_ITEM / 16.))
-                .pl(rems(5. / 16.))
-                .pr(rems(6. / 16.))
-                .gap(rems(7. / 16.))
-                .flex_none()
-                // Same shape and hover as a tab, with a lighter backing than the
-                // active tab's: it labels the workspace (as in Tern) without
-                // competing with it, and stays readable over a see-through
-                // window or a busy backdrop.
-                .rounded(rems(8. / 16.))
-                .border_1()
-                .border_color(ui::border().opacity(0.6))
-                .bg(ui::popover_bg().opacity(0.55))
-                .text_size(rems(12.5 / 16.))
-                .cursor_pointer()
-                .hover(|s| s.bg(ui::popover_bg().opacity(0.8)))
-                .when(!self.popups_open(), |chip| {
-                    chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                })
-                // Keep clicks on the chip from turning into window drags: `occlude`
-                // hides the title bar's drag area from Windows' hit test, and
-                // stopping the mouse-down keeps TitleBar from starting a move.
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                    this.open_workspace_selector(event.position(), window, cx)
-                }))
-                .on_mouse_down(
+        let tip = if space.is_some() {
+            ui::with_action_keys(&tip, &OpenWorkspaces, None, cx)
+        } else {
+            name.clone().into()
+        };
+        h_flex()
+            .id("workspace-chip")
+            .debug_selector(|| "workspace-chip".into())
+            .h(rems(TITLE_ITEM / 16.))
+            .pl(rems(5. / 16.))
+            .pr(rems(6. / 16.))
+            .gap(rems(7. / 16.))
+            .flex_none()
+            // Same shape and hover as a tab, with a lighter backing than the
+            // active tab's: it labels the workspace (as in Tern) without
+            // competing with it, and stays readable over a see-through
+            // window or a busy backdrop.
+            .rounded(rems(8. / 16.))
+            .border_1()
+            .border_color(ui::border().opacity(0.6))
+            .bg(ui::popover_bg().opacity(0.55))
+            .text_size(rems(12.5 / 16.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ui::popover_bg().opacity(0.8)))
+            .when(!self.popups_open(), |chip| {
+                chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            // Keep clicks on the chip from turning into window drags: `occlude`
+            // hides the title bar's drag area from Windows' hit test, and
+            // stopping the mouse-down keeps TitleBar from starting a move.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                this.open_workspace_selector(event.position(), window, cx)
+            }))
+            .when_some(space, |chip, space| {
+                chip.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
@@ -124,41 +160,46 @@ impl Workspace {
                     }),
                 )
                 .child(workspace_avatar(&Mark::of(space)))
-                .map(|chip| {
-                    if self.renaming_workspace(self.current, WorkspaceMenuSource::Chip) {
-                        chip.child(
-                            div()
-                                .w(rems(160. / 16.))
-                                .child(self.workspace_rename_input(cx)),
-                        )
-                    } else {
-                        chip.child(
-                            div()
-                                .max_w(rems(160. / 16.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ui::fg())
-                                .child(name),
-                        )
-                    }
-                })
-                .when_some(dot, |d, color| {
-                    d.child(
+            })
+            .when(space.is_none(), |chip| {
+                chip.child(Icon::new(IconName::Folder).xsmall().text_color(ui::muted()))
+            })
+            .map(|chip| {
+                if space.is_some()
+                    && self.renaming_workspace(self.current, WorkspaceMenuSource::Chip)
+                {
+                    chip.child(
                         div()
-                            .size(rems(6. / 16.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(color),
+                            .w(rems(160. / 16.))
+                            .child(self.workspace_rename_input(cx)),
                     )
-                })
-                .child(
-                    Icon::new(IconName::ChevronDown)
-                        .xsmall()
-                        .text_color(ui::faint()),
-                ),
-        )
+                } else {
+                    chip.child(
+                        div()
+                            .max_w(rems(160. / 16.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg())
+                            .child(name),
+                    )
+                }
+            })
+            .when_some(dot, |d, color| {
+                d.child(
+                    div()
+                        .size(rems(6. / 16.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color),
+                )
+            })
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .xsmall()
+                    .text_color(ui::faint()),
+            )
     }
 
     pub(super) fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -186,6 +227,7 @@ impl Workspace {
                             .leaves()
                             .iter()
                             .any(|id| self.panes.get(id).is_some_and(|pane| pane.needs_you));
+                        let asleep = self.tab_asleep(tab, cx);
                         let focused = tab.focused();
                         let saved = tab.state.saved_focused();
                         let kind = match (&focused, &saved) {
@@ -401,6 +443,9 @@ impl Workspace {
                             )
                             .when(running && !needs_you, |d| {
                                 d.child(ui::tab_work_orbit(rems(8. / 16.), cx.reduce_motion()))
+                            })
+                            .when(asleep && !running && !needs_you, |d| {
+                                d.child(Icon::new(IconName::Moon).xsmall().text_color(ui::faint()))
                             });
                         // Tabs keep a readable width (long titles end in …) and the
                         // strip scrolls sideways when they don't all fit, so every tab
@@ -1309,6 +1354,7 @@ pub(super) mod tests {
                         tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         badge_picker: None,
+                        bots: Default::default(),
                         open_menu: None,
                         workspace_rename: None,
                         tab_selection: None,
@@ -1991,6 +2037,242 @@ exec /bin/cat >/dev/null
         (settings, cx)
     }
 
+    #[cfg(unix)]
+    #[gpui::test]
+    fn hibernation_idle_timeout_configuration_follows_the_owner_relay(cx: &mut TestAppContext) {
+        use gentle_core::remote_machines::{SshAddress, THIS_MACHINE};
+        use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext, point, px, size};
+        use pi_rpc::remote::{Connection, Stream};
+        use serde_json::{Value, json};
+        use std::{
+            os::unix::net::UnixStream,
+            time::{Duration, Instant},
+        };
+
+        use crate::features::remote;
+
+        fn relay_pair() -> (Connection, Connection) {
+            let (desktop, relay) = UnixStream::pair().unwrap();
+            (
+                Connection::plain(Stream::Unix(desktop), "desktop".into()).unwrap(),
+                Connection::plain(Stream::Unix(relay), "relay".into()).unwrap(),
+            )
+        }
+
+        fn draw(cx: &mut VisualTestContext) {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+
+        fn until<T>(
+            cx: &mut VisualTestContext,
+            what: &str,
+            mut seen: impl FnMut(&mut VisualTestContext) -> Option<T>,
+        ) -> T {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                draw(cx);
+                if let Some(result) = seen(cx) {
+                    return result;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn request(cx: &mut VisualTestContext, relay: &Connection) -> Value {
+            let incoming = relay.incoming();
+            until(cx, "idle_timeout request", |_| {
+                std::iter::from_fn(|| incoming.try_recv().ok())
+                    .find(|msg| msg["type"] == "idle_timeout")
+            })
+        }
+
+        let (settings, mut cx) = settings_capture_window(cx);
+        let owner = remote::SavedMachine::over_ssh(&SshAddress::parse("me@studio").unwrap());
+        let old = remote::SavedMachine::over_ssh(&SshAddress::parse("me@old").unwrap());
+        let (local, local_relay) = relay_pair();
+        let (remote, remote_relay) = relay_pair();
+        let (old_remote, old_relay) = relay_pair();
+        let old_hello = json!({"type":"hello", "version":1});
+        let hello = json!({"type":"hello", "version":1,"idleTimeout":true});
+        cx.update(|_, cx| {
+            remote::load(None, None, false, cx);
+            remote::set_this_machine(remote::MachineState::Connecting, cx);
+            remote::reconnect(THIS_MACHINE, Some(local), &hello, cx);
+            for (saved, desktop, hello) in
+                [(&old, old_remote, &old_hello), (&owner, remote, &hello)]
+            {
+                let (placeholder, _peer) = relay_pair();
+                remote::serve_machine(saved.clone(), placeholder, &old_hello, Vec::new(), cx);
+                remote::reconnect(&saved.fingerprint, Some(desktop), hello, cx);
+            }
+            settings.update(cx, |settings, cx| settings.show_remote_access(cx));
+        });
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("idle-timeout:local://this-machine")
+                .is_some(),
+            "the local owner control is shown"
+        );
+        assert!(
+            cx.debug_bounds("idle-timeout:ssh://me@studio").is_some(),
+            "the remote owner control is shown"
+        );
+        assert!(
+            cx.debug_bounds("idle-timeout:ssh://me@old").is_none(),
+            "a relay that doesn't advertise the owner capability has no control"
+        );
+
+        for (relay, seconds) in [(&local_relay, 61), (&remote_relay, 1800)] {
+            let get = request(&mut cx, relay);
+            assert_eq!(get, json!({"type":"idle_timeout", "id":get["id"]}));
+            relay
+                .send(&json!({"type":"idle_timeout", "id":get["id"], "seconds":seconds}))
+                .unwrap();
+        }
+        let custom = "idle-timeout:local://this-machine:After 61 seconds";
+        until(&mut cx, custom, |cx| cx.debug_bounds(custom));
+        let previous = "idle-timeout:ssh://me@studio:After 30 minutes";
+        let mut picker = until(&mut cx, previous, |cx| cx.debug_bounds(previous));
+        let body = cx.debug_bounds("settings-body").expect("settings body");
+        // Debug bounds include controls clipped by the scroll viewport.
+        if !body.contains(&picker.center()) {
+            cx.simulate_event(ScrollEvent {
+                position: body.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), body.center().y - picker.center().y)),
+                ..Default::default()
+            });
+            draw(&mut cx);
+            picker = cx.debug_bounds(previous).expect("the remote owner picker");
+        }
+        assert!(body.contains(&picker.center()), "the picker is in view");
+        cx.simulate_click(picker.center(), Modifiers::none());
+        draw(&mut cx);
+        for preset in [
+            "idle-timeout-choice:0",
+            "idle-timeout-choice:300",
+            "idle-timeout-choice:900",
+            "idle-timeout-choice:1800",
+            "idle-timeout-choice:3600",
+            "idle-timeout-choice:7200",
+        ] {
+            assert!(cx.debug_bounds(preset).is_some(), "missing preset {preset}");
+        }
+        assert!(cx.debug_bounds("idle-timeout-choice:61").is_none());
+        let current = cx.debug_bounds("idle-timeout-choice:1800").unwrap();
+        cx.simulate_click(current.center(), Modifiers::none());
+        let set = request(&mut cx, &remote_relay);
+        assert_eq!(
+            set,
+            json!({"type":"idle_timeout", "id":set["id"], "seconds":1800}),
+            "explicitly choosing the displayed preset still sends a set"
+        );
+        assert!(
+            cx.debug_bounds(previous).is_some(),
+            "keep the previous value while waiting for the server"
+        );
+        let error = "the idle sweep worker could not start";
+        remote_relay
+            .send(&json!({"type":"error", "id":set["id"], "message":error}))
+            .unwrap();
+        let refused = "idle-timeout:ssh://me@studio:error:the idle sweep worker could not start";
+        until(&mut cx, refused, |cx| cx.debug_bounds(refused));
+        let picker = cx
+            .debug_bounds(previous)
+            .expect("the refused write kept the previous choice");
+
+        cx.simulate_click(picker.center(), Modifiers::none());
+        draw(&mut cx);
+        let fifteen = cx.debug_bounds("idle-timeout-choice:900").unwrap();
+        cx.simulate_click(fifteen.center(), Modifiers::none());
+        let silent = request(&mut cx, &remote_relay);
+        assert_eq!(silent["seconds"], 900);
+        draw(&mut cx);
+
+        let deadline_error = "idle-timeout:ssh://me@studio:error:The server did not confirm the idle timeout. Try again.";
+        cx.executor().advance_clock(Duration::from_secs(9));
+        draw(&mut cx);
+        assert!(cx.debug_bounds(deadline_error).is_none());
+        let picker = cx.debug_bounds(previous).unwrap();
+        cx.simulate_click(picker.center(), Modifiers::none());
+        draw(&mut cx);
+        assert!(cx.debug_bounds("idle-timeout-choice:0").is_none());
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds(deadline_error).is_some(),
+            "a silent request must show an error at its deadline"
+        );
+        let picker = cx
+            .debug_bounds(previous)
+            .expect("the deadline kept the last confirmed value");
+        cx.simulate_click(picker.center(), Modifiers::none());
+        draw(&mut cx);
+        let never = cx
+            .debug_bounds("idle-timeout-choice:0")
+            .expect("the dropdown offers Never");
+        cx.simulate_click(never.center(), Modifiers::none());
+        let off = request(&mut cx, &remote_relay);
+        assert_ne!(off["id"], silent["id"]);
+        assert_eq!(
+            off,
+            json!({"type":"idle_timeout", "id":off["id"], "seconds":0}),
+            "the failed choice was sent only once"
+        );
+        remote_relay
+            .send(&json!({"type":"idle_timeout", "id":off["id"], "seconds":0}))
+            .unwrap();
+        let disabled = "idle-timeout:ssh://me@studio:Never";
+        until(&mut cx, disabled, |cx| cx.debug_bounds(disabled));
+        assert!(cx.debug_bounds(refused).is_none());
+        assert!(cx.debug_bounds(deadline_error).is_none());
+
+        // A later listing is a barrier: the receiver will have handled the
+        // old reply by the time it handles this listing on the same connection.
+        remote_relay
+            .send(&json!({"type":"idle_timeout", "id":silent["id"], "seconds":900}))
+            .unwrap();
+        remote_relay
+            .send(&json!({"type":"sessions", "sessions":[{"id":"late", "title":"Late"}]}))
+            .unwrap();
+        until(&mut cx, "a listing after the late reply", |cx| {
+            cx.update(|_, cx| {
+                remote::get(cx)?
+                    .machines()
+                    .iter()
+                    .find(|machine| machine.saved.fingerprint == owner.fingerprint)?
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == "late")
+                    .then_some(())
+            })
+        });
+        assert!(cx.debug_bounds(disabled).is_some());
+        assert!(cx.debug_bounds(deadline_error).is_none());
+        assert!(remote_relay.incoming().try_recv().is_err());
+        assert_eq!(
+            std::iter::from_fn(|| old_relay.incoming().try_recv().ok()).collect::<Vec<_>>(),
+            [json!({"type":"list"})]
+        );
+
+        for (width, rem) in [(560., 24.), (900., 16.), (1200., 12.8)] {
+            cx.simulate_resize(size(px(width), px(900.)));
+            cx.update(|window, _| window.set_rem_size(px(rem)));
+            draw(&mut cx);
+            let row = cx.debug_bounds("idle-timeout:ssh://me@studio").unwrap();
+            let picker = cx.debug_bounds(disabled).unwrap();
+            assert!(
+                row.left() <= picker.left() && picker.right() <= row.right(),
+                "width {width}, rem {rem}"
+            );
+        }
+    }
+
     fn activate_split(
         cx: &mut TestAppContext,
         label: &'static str,
@@ -2252,6 +2534,7 @@ exec /bin/cat >/dev/null
                             sidebar_compact: false,
                             tabs_sidebar_hidden: false,
                             badge_picker: None,
+                            bots: Default::default(),
                             open_menu: None,
                             workspace_rename: None,
                             tab_selection: None,
@@ -2801,6 +3084,203 @@ exec /bin/cat >/dev/null
         workspace.read_with(&cx, |ws, _| {
             assert_eq!(ws.panes.len(), panes, "nothing opened");
             assert!(ws.stages.is_empty(), "no browser card");
+        });
+    }
+
+    /// Two agent tabs: the first gets `method` from its backend while the
+    /// second is shown and holds the keyboard. Returns the first's session
+    /// and pane.
+    fn question_in_the_background(
+        cx: &mut TestAppContext,
+        method: pi_rpc::UiMethod,
+        typed: &str,
+    ) -> (
+        gpui_kit::Entity<Workspace>,
+        gpui_kit::VisualTestContext,
+        gpui_kit::Entity<crate::features::session::SessionView>,
+        super::super::PaneId,
+    ) {
+        let (workspace, mut cx) = workspace_window(cx);
+        let (session, pane) = cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(ws.root(), window, cx);
+                let pane = ws.focused_pane().unwrap();
+                (ws.active_session().unwrap(), pane)
+            })
+        });
+        cx.run_until_parked();
+        session.update_in(&mut cx, |view, window, cx| {
+            view.receive_ui(
+                pi_rpc::UiRequest {
+                    id: "question".into(),
+                    timeout: None,
+                    method,
+                },
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        if !typed.is_empty() {
+            cx.simulate_input(typed);
+        }
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(ws.root(), window, cx);
+                ws.focus_active(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        (workspace, cx, session, pane)
+    }
+
+    fn pick(options: &[&str]) -> pi_rpc::UiMethod {
+        pi_rpc::UiMethod::Select {
+            title: "Pick one".into(),
+            options: options.iter().map(|s| (*s).into()).collect(),
+        }
+    }
+
+    /// #873: a question waiting in a background tab has the keyboard once
+    /// `reveal` shows its tab, so ↓ and Enter answer it without a click.
+    fn keys_answer_after(
+        cx: &mut TestAppContext,
+        reveal: fn(
+            &mut Workspace,
+            super::super::PaneId,
+            &mut gpui_kit::Window,
+            &mut gpui_kit::Context<Workspace>,
+        ),
+    ) {
+        let (workspace, mut cx, session, pane) =
+            question_in_the_background(cx, pick(&["First", "Second"]), "");
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| reveal(ws, pane, window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            session.read_with(&cx, |s, _| (s.needs_you(), s.dialog_choice())),
+            (true, 1),
+            "↓ moved the cursor to Second"
+        );
+        cx.simulate_keystrokes("enter");
+        assert!(
+            !session.read_with(&cx, |s, _| s.needs_you()),
+            "Enter answered the question"
+        );
+    }
+
+    /// A waiting confirm takes its keys too: y answers it.
+    #[gpui::test]
+    fn a_notice_hands_the_keyboard_to_a_waiting_confirm(cx: &mut TestAppContext) {
+        let confirm = pi_rpc::UiMethod::Confirm {
+            title: "Go on?".into(),
+            message: String::new(),
+        };
+        let (workspace, mut cx, session, pane) = question_in_the_background(cx, confirm, "");
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.reveal_pane(pane, window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("y");
+        assert!(
+            !session.read_with(&cx, |s, _| s.needs_you()),
+            "y answered the confirm"
+        );
+    }
+
+    #[gpui::test]
+    fn a_notice_hands_the_keyboard_to_a_waiting_question(cx: &mut TestAppContext) {
+        keys_answer_after(cx, |ws, pane, window, cx| ws.reveal_pane(pane, window, cx));
+    }
+
+    #[gpui::test]
+    fn a_tab_click_hands_the_keyboard_to_a_waiting_question(cx: &mut TestAppContext) {
+        keys_answer_after(cx, |ws, _, window, cx| ws.activate(0, window, cx));
+    }
+
+    #[gpui::test]
+    fn the_next_tab_keys_hand_the_keyboard_to_a_waiting_question(cx: &mut TestAppContext) {
+        keys_answer_after(cx, |ws, _, window, cx| ws.step_drawn(true, window, cx));
+    }
+
+    /// A waiting input keeps what was typed in it when its tab comes back,
+    /// and takes the next keys.
+    #[gpui::test]
+    fn revealing_a_waiting_input_keeps_its_text(cx: &mut TestAppContext) {
+        let input = pi_rpc::UiMethod::Input {
+            title: "Name".into(),
+            placeholder: None,
+        };
+        let (workspace, mut cx, session, pane) = question_in_the_background(cx, input, "abc");
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.reveal_pane(pane, window, cx)));
+        cx.run_until_parked();
+        cx.simulate_input("d");
+        assert_eq!(session.read_with(&cx, |s, cx| s.dialog_text(cx)), "abcd");
+    }
+
+    /// The same for an editor, whose text starts as the backend's prefill.
+    #[gpui::test]
+    fn revealing_a_waiting_editor_keeps_its_text(cx: &mut TestAppContext) {
+        let editor = pi_rpc::UiMethod::Editor {
+            title: "Edit".into(),
+            prefill: Some("draft".into()),
+        };
+        let (workspace, mut cx, session, pane) = question_in_the_background(cx, editor, " one");
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.reveal_pane(pane, window, cx)));
+        cx.run_until_parked();
+        cx.simulate_input("!");
+        // The prefill leaves the cursor at its start, so " one" went before
+        // it; "!" lands right after it, where the cursor was left.
+        assert_eq!(
+            session.read_with(&cx, |s, cx| s.dialog_text(cx)),
+            " one!draft"
+        );
+    }
+
+    /// Focus composer (⌘L) asks for the prompt, so it goes there even while
+    /// a question waits; the question keeps waiting.
+    #[gpui::test]
+    fn focus_composer_reaches_the_prompt_past_a_waiting_question(cx: &mut TestAppContext) {
+        let (workspace, mut cx, session, pane) =
+            question_in_the_background(cx, pick(&["First", "Second"]), "");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.reveal_pane(pane, window, cx);
+                ws.on_focus_composer(&super::super::FocusComposer, window, cx);
+                assert!(ws.panes[&pane].item.focus.is_focused(window));
+            })
+        });
+        assert!(
+            session.read_with(&cx, |s, _| s.needs_you()),
+            "the question still waits"
+        );
+    }
+
+    /// An agent with nothing waiting still hands the keyboard to its prompt.
+    #[gpui::test]
+    fn revealing_an_agent_without_a_question_focuses_its_prompt(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = workspace_window(cx);
+        let (prompt, pane) = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(ws.root(), window, cx);
+                let pane = ws.focused_pane().unwrap();
+                let prompt = ws.panes[&pane].item.focus.clone();
+                ws.open_agent_tab(ws.root(), window, cx);
+                ws.focus_active(window, cx);
+                (prompt, pane)
+            })
+        });
+        cx.update(|window, cx| {
+            assert!(!prompt.is_focused(window));
+            workspace.update(cx, |ws, cx| ws.reveal_pane(pane, window, cx));
+            assert!(prompt.is_focused(window));
         });
     }
 }

@@ -12,6 +12,7 @@ use crate::shared::{language, ui};
 pub(super) fn render(view: &SettingsView, cx: &mut Context<SettingsView>) -> Div {
     v_flex()
         .gap_3()
+        .child(view.remote_close_section(cx))
         .child(view.remote_machines_section(cx))
         .child(div().pt_3().child(ui::section_label(language::text(
             cx,

@@ -344,7 +344,10 @@ impl SettingsView {
     /// Whether the saved backend has `gentle-shell`, under the controls.
     fn render_runs_on_status(&self, cx: &App) -> Div {
         let line = |tone: Tone, text: String| div().pt_2().child(note(tone, text));
-        let label = self.runs_on.choice.label();
+        let label = self
+            .runs_on
+            .choice
+            .label_text(&|key| language::text(cx, key));
         match (
             &self.runs_on.choice,
             self.runs_on.checking,

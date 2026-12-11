@@ -9,6 +9,7 @@ use crate::shared::button::ActionButton;
 use crate::shared::language;
 
 mod accordion;
+mod bots;
 mod compact;
 mod keys;
 mod machines;
@@ -37,6 +38,8 @@ pub(super) struct TabEntry {
     pub needs_you: bool,
     /// This machine's server lists one of its agents as stopped, failing.
     pub failed: bool,
+    /// One of the tab's server sessions is listed asleep.
+    pub asleep: bool,
     /// Panes tiled in the tab.
     pub panes: usize,
     /// Its agent's task list (drawn while Progress on tab is on).
@@ -45,12 +48,15 @@ pub(super) struct TabEntry {
 
 impl TabEntry {
     /// The kind icon carries the tab's state, like the horizontal strip:
-    /// amber when an agent needs you, the accent while one works.
+    /// amber when an agent needs you, the accent while one works, faint
+    /// while it sleeps (calm, never a warning).
     pub fn tone(&self) -> Hsla {
         if self.needs_you {
             ui::warning()
         } else if self.running {
             ui::accent()
+        } else if self.asleep {
+            ui::faint()
         } else if self.shown {
             ui::fg()
         } else {
@@ -63,6 +69,7 @@ impl TabEntry {
     pub fn status_dot(&self, reduce_motion: bool) -> Option<Div> {
         expanded_agent_status(self.running, self.needs_you, reduce_motion)
             .or_else(|| self.failed.then(failed_agent_status))
+            .or_else(|| self.asleep.then(asleep_agent_status))
     }
 
     pub fn tooltip(&self, cx: &App) -> SharedString {
@@ -102,6 +109,17 @@ fn expanded_agent_status(running: bool, needs_you: bool, reduce_motion: bool) ->
     } else {
         slot.child(ui::spinner(gpui_kit::component::Size::XSmall, ui::accent()))
     })
+}
+
+/// A faint moon in the same slot: the session sleeps, with no agent of its
+/// own until the person uses it.
+pub(super) fn asleep_agent_status() -> Div {
+    h_flex()
+        .flex_none()
+        .size(rems(12. / 16.))
+        .items_center()
+        .justify_center()
+        .child(Icon::new(IconName::Moon).xsmall().text_color(ui::faint()))
 }
 
 /// A red dot in the same slot: the agent stopped, failing.
@@ -274,6 +292,7 @@ impl Workspace {
                             running: false,
                             needs_you: false,
                             failed: false,
+                            asleep: self.tab_asleep(tab, cx),
                             panes: saved.layout.len(),
                             todo: None,
                         }
@@ -303,6 +322,7 @@ impl Workspace {
                                     .and_then(|session| session.read(cx).served())
                                     .is_some_and(|served| failed.iter().any(|id| id == served))
                             }),
+                            asleep: self.tab_asleep(tab, cx),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),
                         }

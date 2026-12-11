@@ -1,6 +1,6 @@
 // Caches the app shell only, so the installed app opens without the host.
 // Everything under api/ goes straight to the network and is never stored.
-const CACHE = 'gentle-shell-shell-v4';
+const CACHE = 'gentle-shell-shell-v6';
 const SHELL = ['./', 'app.js', 'dom.js', 'rich.js', 'surfaces.js', 'app.css', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'badge.png'];
 const scope = new URL('./', self.location.href);
 const shellUrls = new Set(SHELL.map((path) => new URL(path, scope).href));

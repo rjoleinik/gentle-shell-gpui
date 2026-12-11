@@ -119,10 +119,13 @@ pub enum LayoutPreset {
 
 impl LayoutPreset {
     pub const ALL: [Self; 2] = [Self::Minimal, Self::Expanded];
-    pub fn label(self) -> &'static str {
+    /// The text key of its name, in the interface language (`language::text`).
+    /// The words under the card have their own keys (`preset_minimal`,
+    /// `preset_expanded`), which say more than the name.
+    pub fn label_key(self) -> &'static str {
         match self {
-            Self::Minimal => "Minimal",
-            Self::Expanded => "Expanded",
+            Self::Minimal => "settings.appearance.layout.name_minimal",
+            Self::Expanded => "settings.appearance.layout.name_expanded",
         }
     }
 }
@@ -574,6 +577,24 @@ mod tests {
         assert_eq!(p.current().tab_layout, TabLayout::Vertical);
         assert!(!p.current().workspace_visible && !p.current().sidebar_visible);
         assert_eq!(p.current().files_width, 420.);
+    }
+
+    /// The preset cards name each preset in the interface language: English
+    /// keeps the names it always had.
+    #[test]
+    fn preset_names_exist_in_both_languages() {
+        let catalog = gentle_core::locale::Catalog::builtin();
+        let text = |locale, key| catalog.lookup(locale, key).unwrap_or_default().to_string();
+        let english: Vec<String> = LayoutPreset::ALL
+            .into_iter()
+            .map(|preset| text("en", preset.label_key()))
+            .collect();
+        assert_eq!(english, ["Minimal", "Expanded"]);
+        let spanish: Vec<String> = LayoutPreset::ALL
+            .into_iter()
+            .map(|preset| text("es", preset.label_key()))
+            .collect();
+        assert_eq!(spanish, ["Mínimo", "Ampliado"]);
     }
 
     /// The tool placement screen names tools and places in the interface

@@ -409,6 +409,7 @@ impl Workspace {
                             m.saved.fingerprint.clone(),
                             m.saved.name.clone(),
                             m.state == crate::features::remote::MachineState::Connected,
+                            m.bots.supported,
                             sessions,
                         )
                     })
@@ -440,12 +441,17 @@ impl Workspace {
                         let _ = weak.update(cx, |ws, cx| ws.open_workspace_switcher(window, cx));
                     }),
                 );
+                menu = menu.item(Self::bots_menu_item(
+                    language::text(cx, "bots.title"),
+                    gentle_core::remote_machines::THIS_MACHINE.to_owned(),
+                    workspace.clone(),
+                ));
                 if !machines.is_empty() {
                     menu = menu
                         .separator()
                         .label(language::text(cx, "workspace.machines.section"));
                 }
-                for (fingerprint, name, connected, sessions) in machines {
+                for (fingerprint, name, connected, bots, sessions) in machines {
                     let weak = workspace.clone();
                     let machine = fingerprint.clone();
                     let on_machine = selected.as_deref() == Some(fingerprint.as_str())
@@ -483,6 +489,13 @@ impl Workspace {
                                 }),
                         );
                     }
+                    if bots {
+                        menu = menu.item(Self::bots_menu_item(
+                            language::text(cx, "bots.on_machine").replace("{}", &name),
+                            fingerprint.clone(),
+                            workspace.clone(),
+                        ));
+                    }
                     if connected {
                         let weak = workspace.clone();
                         menu = menu.item(
@@ -504,6 +517,14 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    fn bots_menu_item(label: String, target: String, workspace: WeakEntity<Self>) -> PopupMenuItem {
+        PopupMenuItem::new(label)
+            .icon(Icon::new(IconName::Bot))
+            .on_click(move |_, window, cx| {
+                let _ = workspace.update(cx, |ws, cx| ws.reveal_bots(target.clone(), window, cx));
+            })
     }
 
     /// Right-click on empty space of the tab area opens this menu.

@@ -1,5 +1,5 @@
 {
-  "_comment": "Policy for scripts/check-locales.mjs (hardcoded user-visible text). brands: never translated, ignored inside a literal. commands: exact literals that are commands, flags or key names. untranslatable: {file, literal, reason} text that legitimately stays as is. known_untranslated: {file, literal} real English UI text still to move into the catalogs; the list can only shrink (an entry whose text is gone fails the check). An entry covers every occurrence of that literal in that file.",
+  "_comment": "Policy for scripts/check-locales.mjs (hardcoded user-visible text). brands: never translated, ignored inside a literal. commands: exact literals that are commands, flags or key names. untranslatable: {file, literal, reason} text that legitimately stays as is. known_untranslated: {file, literal} real English UI text still to move into the catalogs; the list can only shrink (an entry whose text is gone fails the check). An entry covers every occurrence of that literal in that file. A `literal` is the text itself, or, for a dialog button or a toast, the `label()`-style expression as written (`LastTabClose::CloseWorkspace.label()`).",
   "brands": [
     "Gentle Shell",
     "Gentle",
@@ -67,9 +67,18 @@
       "file": "crates/app/src/features/settings/upgrade.rs",
       "literal": "gentle-shell update",
       "reason": "a CLI command shown as a tooltip"
+    },
+    {
+      "file": "crates/app/src/features/workspace/sidebars/machines.rs",
+      "literal": "why.to_string()",
+      "reason": "an error's own text, raised at runtime by the app, Gentle Shell or the remote host: it has no catalog key to draw"
     }
   ],
   "known_untranslated": [
+    {
+      "file": "crates/app/src/app/integration.rs",
+      "literal": "Open an agent to insert paths into its prompt."
+    },
     {
       "file": "crates/app/src/features/explorer/mod.rs",
       "literal": "repo"
@@ -193,6 +202,10 @@
     {
       "file": "crates/app/src/features/genui/templates.rs",
       "literal": "No templates yet. Save one from a surface's Export menu (Save as template)."
+    },
+    {
+      "file": "crates/app/src/features/session/rpc.rs",
+      "literal": "There is no answer to copy yet."
     },
     {
       "file": "crates/app/src/features/settings/bug_report.rs",

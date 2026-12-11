@@ -26,8 +26,13 @@ pub(crate) const READ_DECIDE_WAIT: Duration = Duration::from_secs(3);
 
 impl SessionView {
     /// Whether a screen asks this tab for `method`. A backend that failed or
-    /// exited has nobody to ask: the screen's own path.
+    /// exited has nobody to ask: the screen's own path. A session asleep has
+    /// an agent that only starts for a message, so the screen keeps its own
+    /// path too rather than wake it for a read nobody asked of it.
     pub(crate) fn read_support(&self, method: DesktopMethod) -> ReadSupport {
+        if !self.asks_on_its_own() {
+            return ReadSupport::Legacy;
+        }
         match self.backend.status {
             BackendStatus::Failed(_) | BackendStatus::FolderMissing | BackendStatus::Exited(_) => {
                 ReadSupport::Legacy
@@ -55,6 +60,9 @@ impl SessionView {
 
     /// Send the next queued read once the shared slot is free.
     pub(super) fn sync_reads(&mut self, cx: &mut Context<Self>) {
+        if !self.asks_on_its_own() {
+            return;
+        }
         let applied = self.desktop.reads_pump();
         if !applied.sends.is_empty() {
             self.apply_reads(applied, cx);

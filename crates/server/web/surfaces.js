@@ -24,6 +24,9 @@ export const kindName = (kind) => KIND_NAMES[kind] || 'Surface';
 const arr = (v) => (Array.isArray(v) ? v : []);
 const str = (v) => (v == null ? '' : typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : JSON.stringify(v));
 const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+// The page's own words for a surface: the app hands its catalog reader in
+// `ctx.ui`, and a text it has none for reads as its name, as in the app.
+const word = (ctx, name, vars) => (typeof ctx.ui === 'function' ? ctx.ui(name, vars) : name);
 
 // A `gentle_ui` result's surface: its id, version, kind, title and spec.
 export function snapshotOf(details) {
@@ -81,7 +84,7 @@ function render(snap, ctx) {
     case 'checklist': return checklistView(snap, ctx);
     case 'kanban': return kanbanView(snap, ctx);
     case 'form': return formView(snap, ctx);
-    case 'review': return reviewView(spec);
+    case 'review': return reviewView(snap, ctx);
     case 'html': return htmlView(spec);
     default: return h('pre', {}, JSON.stringify(spec, null, 2));
   }
@@ -803,7 +806,7 @@ function formView(snap, ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// Change review (read-only), and an html page in a sandbox
+// Change review, and an html page in a sandbox
 
 // Lines of `before` and `after` as a unified list: context, removed, added.
 export function lineDiff(before, after) {
@@ -839,21 +842,91 @@ export function diffBlock(lines) {
   return h('ul', { class: 'diff u' }, lines.map((l) => h('li', { class: l.kind }, h('span', { class: 'sg' }, l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ' '), h('span', {}, l.text))));
 }
 
-function reviewView(spec) {
+// The review the agent wrote: a closed card, or one it still owns, is
+// read-only. On a live one the reader accepts the hunks they want and sends
+// those decisions together, as the desktop sends them.
+function reviewView(snap, ctx) {
+  const spec = snap.spec || {};
+  const files = arr(spec.files);
+  const live = Boolean(ctx.send) && !snap.closed;
+  const picked = new Set(); // the hunk ids the reader accepted
+  const toggles = []; // their buttons, closed once the decisions are sent
+  const error = h('p', { class: 'err', role: 'alert' });
+  const send = h('button', { class: 'btn primary', type: 'button', disabled: true, onclick: () => decide() }, word(ctx, 'review_send'));
+
+  // "hunk 2 of src/lib.rs" (the path alone for a file's only hunk): what the
+  // desktop calls the hunk in the event's summary.
+  const named = (file, at) => (arr(file.hunks).length === 1
+    ? str(file.path) : `hunk ${at + 1} of ${str(file.path)}`);
+  // Only a hunk the agent named can be decided back to it.
+  const identified = (hunk) => typeof hunk.id === 'string' && hunk.id !== '';
+
+  // What is sent: one decision per picked hunk, in reading order, and the
+  // whole spec again with those decisions in it and nothing else touched.
+  const batch = () => {
+    const changes = [];
+    const summary = [];
+    const next = structuredClone(spec);
+    files.forEach((file, f) => arr(file.hunks).forEach((hunk, at) => {
+      if (!picked.has(hunk.id)) return;
+      changes.push({ op: 'decide', hunk: hunk.id, decision: 'accepted' });
+      summary.push(`accepted ${named(file, at)}`);
+      const copy = next.files?.[f]?.hunks?.[at];
+      if (copy) copy.decision = 'accepted';
+    }));
+    return { changes, summary, next };
+  };
+
+  const decide = async () => {
+    if (!picked.size) return;
+    const { changes, summary, next } = batch();
+    error.textContent = '';
+    send.disabled = true;
+    try {
+      await ctx.send(changes, summary, next);
+      // The agent's next version is where a hunk reads as applied: until it
+      // arrives the card waits, and a send that fails gives the picks back.
+      send.textContent = word(ctx, 'review_sent');
+      for (const toggle of toggles) toggle.disabled = true;
+    } catch (err) {
+      error.textContent = `Not sent: ${err.message}`;
+      send.disabled = false;
+    }
+  };
+
+  const toggle = (file, at, hunk) => {
+    const button = h('button', {
+      class: 'btn sec small hunk-decide', type: 'button', 'aria-pressed': 'false',
+      'aria-label': word(ctx, 'review_accept_hunk', { n: at + 1, path: str(file.path) }),
+      onclick: () => {
+        const on = !picked.has(hunk.id);
+        if (on) picked.add(hunk.id);
+        else picked.delete(hunk.id);
+        button.setAttribute('aria-pressed', String(on));
+        button.textContent = on ? word(ctx, 'review_accepted') : word(ctx, 'review_accept');
+        send.disabled = !picked.size;
+      },
+    }, word(ctx, 'review_accept'));
+    toggles.push(button);
+    return button;
+  };
+
   return h('div', { class: 'review' },
     spec.summary ? h('p', { class: 'help' }, str(spec.summary)) : null,
-    arr(spec.files).map((f) => {
+    files.map((f) => {
       const hunks = arr(f.hunks);
       const body = hunks.length
-        ? hunks.map((hk) => [hk.header ? h('p', { class: 'hunk-head' }, str(hk.header)) : null,
+        ? hunks.map((hk, at) => [hk.header ? h('p', { class: 'hunk-head' }, str(hk.header)) : null,
           hk.decision ? h('p', { class: `decision ${hk.decision}` }, str(hk.decision)) : null,
           diffBlock(arr(hk.lines).map(hunkLine)),
-          hk.note ? h('p', { class: 'note' }, str(hk.note)) : null])
+          hk.note ? h('p', { class: 'note' }, str(hk.note)) : null,
+          live && identified(hk) && !hk.applied ? toggle(f, at, hk) : null])
         : diffBlock(lineDiff(f.before, f.after).filter((l, i, all) => l.kind !== 'ctx' || all.slice(Math.max(0, i - 2), i + 3).some((x) => x.kind !== 'ctx')));
       return h('details', { class: 'rv-file', open: true },
         h('summary', {}, h('span', { class: `rv-status ${f.status || 'modified'}` }, str(f.status || 'modified')), h('span', { class: 'rv-path' }, str(f.path))),
         body);
-    }));
+    }),
+    live ? [error, send] : null);
 }
 
 // The page in an iframe with an opaque origin and no network: its scripts

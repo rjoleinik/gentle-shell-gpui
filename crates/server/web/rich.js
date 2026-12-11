@@ -4,7 +4,7 @@
 // nodes, never HTML, so agent text can't become markup; links open only
 // http(s) and mailto.
 
-import { h } from './dom.js';
+import { h, icon } from './dom.js';
 import { mermaidDiagram, diagramView } from './surfaces.js';
 
 const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([\w+#.-]*)/;
@@ -166,7 +166,7 @@ function listItem({ lines }) {
   if (!task) return h('li', {}, parts);
   const done = task[1] !== ' ';
   return h('li', { class: `task${done ? ' done' : ''}` },
-    h('span', { class: 'box', role: 'img', 'aria-label': done ? 'Done' : 'Not done' }, done ? '✓' : ''),
+    h('span', { class: `cb${done ? ' on' : ''}`, role: 'img', 'aria-label': done ? 'Done' : 'Not done' }, done ? icon('check') : null),
     h('span', {}, parts));
 }
 
@@ -179,14 +179,46 @@ function table(head, rows, align) {
       h('tbody', {}, rows.map((r) => h('tr', {}, Array.from({ length: width }, (_, i) => cell('td', r[i], i)))))));
 }
 
+// The code block's words, set by the page (`phone.ui.*`): without them it has
+// no copy action, and a page that cannot write to the clipboard gets none either.
+let copyWords = { copy: '', copied: '' };
+export function setCopyLabels(next) {
+  copyWords = { ...copyWords, ...next };
+}
+
+// A copy button only where the page can write to the clipboard: on an insecure
+// origin (a host reached over plain http) it would fail silently.
+function copyButton(code) {
+  const canWrite = typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function';
+  if (!copyWords.copy || !canWrite) return null;
+  const button = h('button', { class: 'copy', type: 'button', 'aria-label': copyWords.copy, onclick: async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      return;
+    }
+    button.className = 'copy done';
+    button.setAttribute('aria-label', copyWords.copied);
+    clearTimeout(button.timer);
+    button.timer = setTimeout(() => {
+      button.className = 'copy';
+      button.setAttribute('aria-label', copyWords.copy);
+    }, 1600);
+    button.timer?.unref?.();
+  } }, icon('copy', 'cp'), icon('check', 'ok'));
+  return button;
+}
+
 function codeBlock(code, lang) {
   if (lang === 'mermaid') {
     const spec = mermaidDiagram(code);
     if (spec) return h('figure', { class: 'md-diagram' }, diagramView(spec), h('figcaption', {}, 'Mermaid diagram'));
   }
-  return h('div', { class: 'code' },
-    lang ? h('span', { class: 'lang' }, lang) : null,
-    h('pre', {}, h('code', {}, code)));
+  const copy = copyButton(code);
+  const head = lang || copy
+    ? h('div', { class: 'ch' }, lang ? h('span', { class: 'lang' }, lang) : null, copy)
+    : null;
+  return h('div', { class: 'code' }, head, h('pre', {}, h('code', {}, code)));
 }
 
 // Lines of one paragraph: a line break where the agent broke the line.

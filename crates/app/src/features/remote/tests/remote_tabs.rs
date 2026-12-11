@@ -22,14 +22,22 @@ const SESSION: &str = "s1";
 /// The other machine's server, as the test plays it.
 struct Server {
     connection: Arc<Connection>,
-    /// What the app sent besides `list` and `attach`.
+    /// What the app sent, including `list` and `attach`.
     heard: async_channel::Receiver<Value>,
+    /// Everything it sent, kept as it arrives, for what a test looks at more
+    /// than once.
+    log: Vec<Value>,
 }
 
 impl Server {
     /// Serve `connection`: `list` gets `sessions`, `attach` a snapshot of
-    /// a conversation of one prompt, "hello".
+    /// a conversation of one prompt, "hello". Everything either side says is
+    /// kept, so a test can look at what came and went in any order.
     fn serve(connection: Connection, sessions: Vec<SessionInfo>) -> Self {
+        Self::serve_with_list(connection, Some(sessions))
+    }
+
+    fn serve_with_list(connection: Connection, sessions: Option<Vec<SessionInfo>>) -> Self {
         let connection = Arc::new(connection);
         let (tell, heard) = async_channel::unbounded();
         let incoming = connection.incoming();
@@ -37,26 +45,43 @@ impl Server {
         std::thread::spawn(move || {
             while let Ok(message) = incoming.recv_blocking() {
                 let reply = match message["type"].as_str() {
-                    Some("list") => wire::sessions(&sessions),
-                    Some("attach") => wire::snapshot(
+                    Some("list") => sessions.as_deref().map(wire::sessions),
+                    Some("attach") => Some(wire::snapshot(
                         message["session"].as_str().unwrap_or_default(),
                         json!([{"role": "user", "content": "hello"}]),
                         json!({"isStreaming": false}),
                         Vec::new(),
-                    ),
-                    _ => {
-                        let _ = tell.send_blocking(message);
-                        continue;
-                    }
+                    )),
+                    _ => None,
                 };
-                let _ = answering.send(&reply);
+                let _ = tell.send_blocking(message);
+                if let Some(reply) = reply {
+                    let _ = answering.send(&reply);
+                }
             }
         });
-        Self { connection, heard }
+        Self {
+            connection,
+            heard,
+            log: Vec::new(),
+        }
     }
 
     fn send(&self, message: Value) {
         self.connection.send(&message).unwrap();
+    }
+
+    /// Everything the app sent of `kind` so far, in order.
+    fn seen(&mut self, kind: &str, cx: &mut VisualTestContext) -> Vec<Value> {
+        cx.run_until_parked();
+        while let Ok(message) = self.heard.try_recv() {
+            self.log.push(message);
+        }
+        self.log
+            .iter()
+            .filter(|message| message["type"] == kind)
+            .cloned()
+            .collect()
     }
 
     /// The next message the app sent of `kind`.
@@ -77,6 +102,15 @@ impl Server {
 
 fn session(id: &str, title: &str) -> SessionInfo {
     SessionInfo::named(id, title)
+}
+
+/// A session its server put to sleep: listed, idle, with no agent of its own.
+fn hibernated(id: &str, title: &str) -> SessionInfo {
+    SessionInfo {
+        hibernated: true,
+        activity: Some(wire::Activity::Idle),
+        ..SessionInfo::named(id, title)
+    }
 }
 
 /// Run the app until `done` holds, while the network's threads work.
@@ -327,7 +361,185 @@ fn a_lost_connection_shows_reconnecting_and_reattaches_with_a_fresh_snapshot(
     // Back: the tab attaches again and shows the conversation as the host
     // has it, without the name the event gave before.
     other.listen();
-    let _server = Server::serve(other.admitted(cx), vec![session(SESSION, "agent")]);
+    let mut server = Server::serve(other.admitted(cx), vec![session(SESSION, "agent")]);
     until(cx, "the reattach", |cx| !reconnecting(&tab, cx));
+    assert_eq!(
+        server.seen("attach", cx),
+        vec![json!({"type": "attach", "session": SESSION})]
+    );
     assert_eq!(named(&tab, cx).as_deref(), Some("hello"));
+}
+
+#[gpui_kit::test]
+fn a_sleeping_session_is_reattached_only_once_its_tab_is_shown(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-sleep");
+    let (machine, mut other, server, cx) = paired(&scratch, vec![hibernated(SESSION, "agent")], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the snapshot", |cx| {
+        named(&tab, cx).as_deref() == Some("hello")
+    });
+
+    // The machine goes away and comes back, its session still asleep.
+    other.stop();
+    server.connection.finish();
+    let reconnecting = |tab: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        tab.read_with(cx, |tab, _| tab.reconnecting())
+    };
+    until(cx, "reconnecting", |cx| reconnecting(&tab, cx));
+    other.listen();
+    let mut server = Server::serve(other.admitted(cx), vec![hibernated(SESSION, "back")]);
+    // Wait until the app has received the fresh listing, not just until
+    // the server has seen the list request.
+    until(cx, "the new asleep listing", |cx| {
+        listed(cx) == [(SESSION.into(), "back".into())]
+    });
+    assert!(server.seen("attach", cx).is_empty(), "the tab attached");
+    assert!(reconnecting(&tab, cx));
+
+    // Shown, its tab attaches, which is what wakes it.
+    assert_reattached(&tab, &mut server, cx);
+}
+
+/// Drop the connection and wait for the tab to show it is reconnecting.
+fn away(tab: &Entity<SessionView>, other: &mut Other, server: &Server, cx: &mut VisualTestContext) {
+    other.stop();
+    server.connection.finish();
+    until(cx, "reconnecting", |cx| {
+        tab.read_with(cx, |tab, _| tab.reconnecting())
+    });
+}
+
+fn assert_reattached(tab: &Entity<SessionView>, server: &mut Server, cx: &mut VisualTestContext) {
+    until(cx, "an attach and its snapshot", |cx| {
+        tab.update(cx, |tab, cx| tab.sync_sleep(true, cx));
+        !server.seen("attach", cx).is_empty() && !tab.read_with(cx, |tab, _| tab.reconnecting())
+    });
+    assert_eq!(
+        server.seen("attach", cx),
+        vec![json!({"type": "attach", "session": SESSION})]
+    );
+}
+
+#[gpui_kit::test]
+fn a_tab_shown_while_its_machine_is_away_attaches_when_it_comes_back(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-sleep-away");
+    let (machine, mut other, server, cx) = paired(&scratch, vec![hibernated(SESSION, "agent")], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the snapshot", |cx| {
+        named(&tab, cx).as_deref() == Some("hello")
+    });
+    away(&tab, &mut other, &server, cx);
+    tab.update(cx, |tab, cx| tab.sync_sleep(true, cx));
+    cx.run_until_parked();
+
+    other.listen();
+    let mut server = Server::serve(other.admitted(cx), vec![hibernated(SESSION, "back")]);
+    assert_reattached(&tab, &mut server, cx);
+}
+
+#[gpui_kit::test]
+fn a_tab_left_out_of_a_reconnection_attaches_once_its_session_is_awake(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-sleep-awake");
+    // It slept while the tab was disconnected: the new list, not the
+    // remembered awake state, decides whether the hidden tab can attach.
+    let (machine, mut other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the snapshot", |cx| {
+        named(&tab, cx).as_deref() == Some("hello")
+    });
+    away(&tab, &mut other, &server, cx);
+
+    other.listen();
+    let mut server = Server::serve(other.admitted(cx), vec![hibernated(SESSION, "back")]);
+    until(cx, "the new asleep listing", |cx| {
+        listed(cx) == [(SESSION.into(), "back".into())]
+    });
+    assert!(
+        server.seen("attach", cx).is_empty(),
+        "the hidden tab attached"
+    );
+
+    server.send(wire::sessions(&[session(SESSION, "awake elsewhere")]));
+    until(cx, "the new awake listing", |cx| {
+        listed(cx) == [(SESSION.into(), "awake elsewhere".into())]
+    });
+    tab.update(cx, |tab, cx| tab.sync_sleep(false, cx));
+    assert!(
+        server.seen("attach", cx).is_empty(),
+        "the hidden tab attached"
+    );
+    assert_reattached(&tab, &mut server, cx);
+}
+
+/// The `s2` attach is a wire barrier: it is sent after the client reads the
+/// new listing and would have sent any automatic attach for the closed row.
+fn reconnect_with_closed(cx: &mut TestAppContext, closed: SessionInfo, expected: &[Value]) {
+    let scratch = Scratch::new("tabs-closed-undo");
+    let mut before_close = closed.clone();
+    before_close.closed = false;
+    let (machine, mut other, server, cx) = paired(&scratch, vec![before_close], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the first snapshot", |cx| {
+        named(&tab, cx).as_deref() == Some("hello")
+    });
+    away(&tab, &mut other, &server, cx);
+    tab.update(cx, |tab, cx| tab.sync_sleep(false, cx));
+
+    other.listen();
+    let mut server = Server::serve(other.admitted(cx), vec![closed, session("s2", "fresh")]);
+    until(cx, "the fresh list", |cx| {
+        listed(cx) == [("s2".into(), "fresh".into())]
+    });
+    let at = SessionRef {
+        machine,
+        machine_name: "studio".into(),
+        session: "s2".into(),
+        title: "fresh".into(),
+    };
+    let (_control, _incoming) =
+        cx.update(|_, cx| crate::features::remote::follow(&at, cx).unwrap());
+    until(cx, "the explicit control attach", |cx| {
+        server
+            .seen("attach", cx)
+            .iter()
+            .any(|m| m["session"] == "s2")
+    });
+    assert_eq!(server.seen("attach", cx), expected);
+}
+
+#[gpui_kit::test]
+fn a_hidden_reconnect_does_not_wake_a_sleeping_session_closed_with_undo(cx: &mut TestAppContext) {
+    let mut closed = hibernated(SESSION, "agent");
+    closed.closed = true;
+    reconnect_with_closed(cx, closed, &[wire::attach("s2")]);
+}
+
+#[gpui_kit::test]
+fn a_hidden_reconnect_still_attaches_an_awake_session_closed_with_undo(cx: &mut TestAppContext) {
+    let mut closed = session(SESSION, "agent");
+    closed.closed = true;
+    reconnect_with_closed(cx, closed, &[wire::attach(SESSION), wire::attach("s2")]);
+}
+
+#[gpui_kit::test]
+fn a_reconnect_still_attaches_when_the_peer_never_answers_list(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-no-list");
+    let (machine, mut other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the first snapshot", |cx| {
+        named(&tab, cx).as_deref() == Some("hello")
+    });
+    away(&tab, &mut other, &server, cx);
+
+    other.listen();
+    let mut server = Server::serve_with_list(other.admitted(cx), None);
+    until(cx, "the list request", |cx| {
+        !server.seen("list", cx).is_empty()
+    });
+    assert!(server.seen("attach", cx).is_empty());
+    cx.executor().advance_clock(Duration::from_secs(5));
+    until(cx, "the fallback attach and snapshot", |cx| {
+        !server.seen("attach", cx).is_empty() && !tab.read_with(cx, |tab, _| tab.reconnecting())
+    });
+    assert_eq!(server.seen("attach", cx), vec![wire::attach(SESSION)]);
 }

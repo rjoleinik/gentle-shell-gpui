@@ -2316,20 +2316,23 @@ impl SessionView {
                 _ => None,
             })
             .sum();
-        let parts = steps::run_summary(items, run)
+        let parts: Vec<AnyElement> = steps::run_summary(items, run)
             .into_iter()
             .enumerate()
             .flat_map(|(n, (kind, count))| {
                 let icon = kind_icon(kind);
+                let label =
+                    language::text(cx, kind.label_key(count)).replace("{}", &count.to_string());
                 let separator =
                     (n > 0).then(|| div().text_color(ui::faint()).child("·").into_any_element());
                 separator.into_iter().chain([h_flex()
                     .gap_2()
                     .flex_shrink_0()
                     .child(Icon::new(icon).small().text_color(step_tone(icon)))
-                    .child(div().text_color(ui::muted()).child(kind.label(count)))
+                    .child(div().text_color(ui::muted()).child(label))
                     .into_any_element()])
-            });
+            })
+            .collect();
         h_flex()
             .id(("run", start))
             .w_full()

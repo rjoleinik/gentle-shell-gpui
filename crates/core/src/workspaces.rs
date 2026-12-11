@@ -262,14 +262,6 @@ impl LastTabClose {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Ask => "Ask",
-            Self::CloseWorkspace => "Close workspace",
-            Self::KeepOpen => "Keep it open",
-        }
-    }
-
     /// The saved value; anything unreadable asks, so a typo never closes a
     /// workspace on its own.
     pub fn from_json(value: &Value) -> Self {

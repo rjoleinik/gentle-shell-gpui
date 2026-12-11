@@ -207,6 +207,12 @@ impl Workspace {
             .or_else(|| tab.leaves().iter().find_map(session))
     }
 
+    /// The shown tab's agent is at work: the theme's scene holds still.
+    pub fn scene_working(&self, cx: &App) -> bool {
+        self.shown_session()
+            .is_some_and(|session| session.read(cx).scene_working())
+    }
+
     /// What the theme's scene reads of the shown tab's conversation
     /// (`g.app`); the defaults when the tab has no agent.
     pub fn scene_app(&self, cx: &App) -> crate::shared::backdrop::AppState {

@@ -101,24 +101,6 @@ fn foreground_in(t: &TermColors, color: Color, overrides: &Colors, dimmed: bool)
     }
 }
 
-/// Foreground with the DIM attribute applied.
-pub(crate) fn foreground(color: Color, overrides: &Colors, dimmed: bool) -> Rgb {
-    if let Color::Spec(rgb) = color {
-        // Truecolor needs no palette.
-        return if dimmed { dim(rgb) } else { rgb };
-    }
-    themes::term(|t| foreground_in(t, color, overrides, dimmed))
-}
-
-/// Cell background; `None` for the default background so the pane glass shows.
-pub(crate) fn background(color: Color, overrides: &Colors) -> Option<Rgb> {
-    match color {
-        Color::Named(NamedColor::Background) => None,
-        Color::Spec(rgb) => Some(rgb),
-        other => Some(themes::term(|t| resolve_in(t, other, overrides))),
-    }
-}
-
 pub(crate) fn hsla(rgb: Rgb) -> Hsla {
     Rgba {
         r: rgb.r as f32 / 255.,
@@ -129,9 +111,57 @@ pub(crate) fn hsla(rgb: Rgb) -> Hsla {
     .into()
 }
 
+/// Cell colors for one frame of a grid: the theme read once, and the last
+/// foreground (with the DIM attribute applied) and background kept, as runs
+/// of cells share them (a screen is thousands of cells, most of them the
+/// same two colors). The default background is `None`, so the pane glass
+/// shows.
+pub(crate) struct FrameColors<'a> {
+    term: TermColors,
+    overrides: &'a Colors,
+    fg: Option<(Color, bool, Hsla)>,
+    bg: Option<(Color, Option<Hsla>)>,
+}
+
+impl<'a> FrameColors<'a> {
+    pub(crate) fn new(overrides: &'a Colors) -> Self {
+        Self {
+            term: themes::term(|t| *t),
+            overrides,
+            fg: None,
+            bg: None,
+        }
+    }
+
+    pub(crate) fn foreground(&mut self, color: Color, dimmed: bool) -> Hsla {
+        match self.fg {
+            Some((last, last_dimmed, value)) if last == color && last_dimmed == dimmed => value,
+            _ => {
+                let value = hsla(foreground_in(&self.term, color, self.overrides, dimmed));
+                self.fg = Some((color, dimmed, value));
+                value
+            }
+        }
+    }
+
+    pub(crate) fn background(&mut self, color: Color) -> Option<Hsla> {
+        match self.bg {
+            Some((last, value)) if last == color => value,
+            _ => {
+                let value = match color {
+                    Color::Named(NamedColor::Background) => None,
+                    other => Some(hsla(resolve_in(&self.term, other, self.overrides))),
+                };
+                self.bg = Some((color, value));
+                value
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{background, foreground_in, indexed_in, named_in, resolve_in};
+    use super::{FrameColors, foreground_in, hsla, indexed_in, named_in, resolve_in};
     use crate::shared::themes::{self, TermColors};
     use alacritty_terminal::term::color::Colors;
     use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
@@ -212,21 +242,20 @@ mod tests {
     fn default_background_is_transparent_and_dim_darkens() {
         let t = theme("Gentleman-Cute");
         let none = Colors::default();
+        let mut frame = FrameColors::new(&none);
+        assert_eq!(frame.background(Color::Named(NamedColor::Background)), None);
         assert_eq!(
-            background(Color::Named(NamedColor::Background), &none),
-            None
-        );
-        assert_eq!(
-            background(Color::Spec(rgb(1, 2, 3)), &none),
-            Some(rgb(1, 2, 3))
+            frame.background(Color::Spec(rgb(1, 2, 3))),
+            Some(hsla(rgb(1, 2, 3)))
         );
         let dimmed = foreground_in(&t, Color::Named(NamedColor::Red), &none, true);
         assert!(dimmed.r < 0xff);
         let dim_true = foreground_in(&t, Color::Spec(rgb(30, 60, 90)), &none, true);
         assert_eq!(dim_true, rgb(20, 40, 60));
-        assert_eq!(
-            super::foreground(Color::Spec(rgb(30, 60, 90)), &none, true),
-            rgb(20, 40, 60)
-        );
+        // The same color dimmed and not, one after the other: each its own.
+        let spec = Color::Spec(rgb(30, 60, 90));
+        assert_eq!(frame.foreground(spec, true), hsla(rgb(20, 40, 60)));
+        assert_eq!(frame.foreground(spec, false), hsla(rgb(30, 60, 90)));
+        assert_eq!(frame.foreground(spec, true), hsla(rgb(20, 40, 60)));
     }
 }

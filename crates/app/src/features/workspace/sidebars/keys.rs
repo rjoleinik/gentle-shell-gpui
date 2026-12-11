@@ -500,7 +500,7 @@ impl Workspace {
 
 /// How far a list showing `list` must scroll to show all of `row`; `None`
 /// when it already does.
-fn reveal_by(row: Bounds<Pixels>, list: Bounds<Pixels>) -> Option<Pixels> {
+pub(super) fn reveal_by(row: Bounds<Pixels>, list: Bounds<Pixels>) -> Option<Pixels> {
     if row.top() < list.top() {
         Some(list.top() - row.top())
     } else if row.bottom() > list.bottom() {

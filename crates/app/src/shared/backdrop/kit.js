@@ -8,8 +8,11 @@
 // scenes written for that mod run here unchanged.
 
 // ── Output: 10 numbers per command (op, then up to 9 arguments) ────────────
+// `__MAX_SHAPES` and `__MAX_POINTS` come from the app (`scene.rs`): what a
+// frame draws past them is dropped, so a runaway scene can't slow the window.
 let __buf = new Float64Array(10 * 8192), __n = 0;
 const __push = (op, a, b, c, d, e, f, g, h, k = 0) => {
+  if (__n >= __MAX_SHAPES) return;
   if ((__n + 1) * 10 > __buf.length) {
     const grown = new Float64Array(__buf.length * 2);
     grown.set(__buf);
@@ -54,6 +57,9 @@ const __clamp = a => (a > 1 ? 1 : a > 0 ? a : 0);
 // names its first pair and how many pairs it spans.
 let __pts = new Float64Array(2 * 16384), __np = 0;
 const __pt = (x, y) => {
+  // Past the limit only counted: a path reaching there isn't drawn whole,
+  // so the app skips it.
+  if (__np >= __MAX_POINTS * 2) { __np += 2; return; }
   if (__np + 2 > __pts.length) {
     const grown = new Float64Array(__pts.length * 2);
     grown.set(__pts);
@@ -325,9 +331,12 @@ const hsl = ([r, gg, b]) => {
   const h = !d ? 0 : hi === r ? ((gg - b) / d + 6) % 6 : hi === gg ? (b - r) / d + 2 : (r - gg) / d + 4;
   return `${Math.round(h * 60)} ${(s * 100).toFixed(1)}% ${(l * 100).toFixed(1)}%`;
 };
+// Math's builtins as locals: QuickJS has no JIT, and a global lookup of
+// `Math` plus a property read on every call is a large share of a cell's cost.
+const __imul = Math.imul, __floor = Math.floor;
 const hash = (a, b, c = 0) => {
-  let h = Math.imul(a, 374761393) ^ Math.imul(b, 668265263) ^ Math.imul(c, 1442695041);
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  let h = __imul(a, 374761393) ^ __imul(b, 668265263) ^ __imul(c, 1442695041);
+  h = __imul(h ^ (h >>> 13), 1274126177);
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 };
 
@@ -426,10 +435,13 @@ const __codesOf = set => [...set].map(ch => ch.codePointAt(0));
 const __GLYPH_CODES = __codesOf(GLYPHS), __LOOSE_CODES = __codesOf(LOOSE);
 // One cell: its background square and its glyph, written straight into the
 // output (this runs for every cell of every frame, and QuickJS has no JIT:
-// each call and allocation saved here counts). `m` multiplies its alpha.
-const __put = (px, py, c, sx, sy, t, m) => {
+// each call, allocation and typed-array write saved here counts). `m`
+// multiplies its alpha. `ph`, when given, is the cell's `hash(sy, sx) * 7`,
+// which doesn't change from frame to frame. The two last numbers of both
+// commands stay as `__frame` cleared them: 0.
+const __put = (px, py, c, sx, sy, t, m, ph) => {
   const a0 = (c.a ?? 1) * m, a = a0 > 1 ? 1 : a0 > 0 ? a0 : 0;
-  if (a < .01) return;
+  if (a < .01 || __n + 2 > __MAX_SHAPES) return;
   if ((__n + 2) * 10 > __buf.length) {
     const grown = new Float64Array(__buf.length * 2);
     grown.set(__buf);
@@ -439,7 +451,7 @@ const __put = (px, py, c, sx, sy, t, m) => {
   if (bgc) {
     const bg = __color(bgc), i = __n++ * 10;
     b[i] = 1; b[i + 1] = px + 2; b[i + 2] = py + 2; b[i + 3] = CELL - 4; b[i + 4] = CELL - 4;
-    b[i + 5] = 3; b[i + 6] = bg[0]; b[i + 7] = a * bg[1]; b[i + 8] = 0; b[i + 9] = 0;
+    b[i + 5] = 3; b[i + 6] = bg[0]; b[i + 7] = a * bg[1];
   }
   const fgc = c.fg;
   if (!fgc) return;
@@ -448,12 +460,12 @@ const __put = (px, py, c, sx, sy, t, m) => {
   if (ch == null) {
     // glyph(), as codes
     const codes = bgc ? __GLYPH_CODES : __LOOSE_CODES;
-    code = codes[Math.floor(hash(sx, sy, Math.floor(t * 1.2 + hash(sy, sx) * 7)) * codes.length)];
+    code = codes[__floor(hash(sx, sy, __floor(t * 1.2 + (ph ?? hash(sy, sx) * 7))) * codes.length)];
   } else if (ch) code = ch.codePointAt(0);
   else return;
   const fg = __color(fgc), i = __n++ * 10;
   b[i] = 3; b[i + 1] = px + CELL / 2; b[i + 2] = py + CELL / 2 + 1; b[i + 3] = __glyphSize; b[i + 4] = code;
-  b[i + 5] = fg[0]; b[i + 6] = a * fg[1]; b[i + 7] = 1; b[i + 8] = 0; b[i + 9] = 0;
+  b[i + 5] = fg[0]; b[i + 6] = a * fg[1]; b[i + 7] = 1;
 };
 let __glyphSize = 13;
 
@@ -475,18 +487,29 @@ const __cellsOf = (art, pal) => {
   return cells;
 };
 
+// Each grid cell's `hash(y, x) * 7` (the glyph's phase), for `__phaseCols`
+// columns: the same every frame, so worked out once per size.
+let __phase = new Float64Array(0), __phaseCols = 0;
+
 const __ascii = (scene, W, H, t) => {
   const cols = Math.ceil(W / CELL), rows = Math.ceil(H / CELL);
   for (let x = 0; x <= cols; x++) __push(1, x * CELL, 0, 1, H, 0, 0xa0b4ff, .05, 0);
   for (let y = 0; y <= rows; y++) __push(1, 0, y * CELL, W, 1, 0, 0xa0b4ff, .05, 0);
-  if (scene.cell)
+  if (scene.cell) {
+    if (__phaseCols !== cols || __phase.length !== cols * rows) {
+      __phase = new Float64Array(cols * rows);
+      __phaseCols = cols;
+      for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) __phase[y * cols + x] = hash(y, x) * 7;
+    }
+    const phase = __phase;
     for (let y = 0; y < rows; y++) {
-      const py = y * CELL;
+      const py = y * CELL, row = y * cols;
       for (let x = 0; x < cols; x++) {
         const c = scene.cell(x, y, cols, rows, t);
-        if (c) __put(x * CELL, py, c, x, y, t, 1);
+        if (c) __put(x * CELL, py, c, x, y, t, 1, phase[row + x]);
       }
     }
+  }
   const sprites = scene.sprites?.(cols, rows, t) ?? [];
   for (let si = 0; si < sprites.length; si++) {
     const s = sprites[si];
@@ -530,13 +553,22 @@ const __pick = () => {
   __scene = keys.length ? SCENES[keys[keys.length - 1]] : undefined;
   return !!__scene;
 };
+const __MAX_CELLS = 4500;
 const __frame = (W, H, t, cell, image) => {
+  // Clears what the last frame wrote: `__put` leaves its zeros unwritten.
+  __buf.fill(0, 0, __n * 10);
   __n = 0; __np = 0;
   __g.resetTransform(); __saved.length = 0;
   __g.width = W; __g.height = H; __g.t = t;
   __g.image = image ? { x: image[0], y: image[1], w: image[2], h: image[3] } : null;
   const most = typeof __scene.size === 'number' ? __scene.size : 22;
   CELL = Math.max(8, Math.min(cell, most));
+  // `cell` runs for every cell, so a grid's cost follows the window's area:
+  // past `__MAX_CELLS` (a 1920 × 1080 window at 22 px) the cells grow
+  // instead, so a large screen costs what a common one does. A scene that
+  // sets `size` keeps its cells no larger than that.
+  if ((__scene.cell || __scene.sprites) && Math.ceil(W / CELL) * Math.ceil(H / CELL) > __MAX_CELLS)
+    CELL = Math.min(typeof __scene.size === 'number' ? __scene.size : Infinity, Math.ceil(Math.sqrt(W * H / __MAX_CELLS)));
   __glyphSize = Math.round(CELL * 13 / 22);
   if (__scene.draw) __scene.draw(__g, t);
   __g.resetTransform();

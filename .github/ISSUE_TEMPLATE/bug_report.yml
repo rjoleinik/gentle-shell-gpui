@@ -7,6 +7,13 @@ body:
   - type: markdown
     attributes:
       value: |
+        **Security:** maintainers never ask you to paste a command that downloads and runs a
+        script (`irm … | iex`, `curl … | sh`). If someone answers your issue with one, don't
+        run it: that is how malware is spread on GitHub. Report the comment instead.
+
+  - type: markdown
+    attributes:
+      value: |
         Thanks for reporting. Write the title and the report in English, with the title as
         `bug(area): what goes wrong` (for example `bug(providers): the key icon shows an error`).
         Replace `area` with the part of the app, like `session`, `providers` or `settings`.

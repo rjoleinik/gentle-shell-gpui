@@ -320,13 +320,17 @@ pub fn pixel_rose(height: f32, color: Hsla) -> impl IntoElement {
         |_, _, _| {},
         move |bounds, _, window, _| {
             let side = px((dot * 0.55).max(1.0));
-            for &(x, y) in dots {
-                let origin = point(
-                    bounds.origin.x + px(x as f32 * dot),
-                    bounds.origin.y + px(y as f32 * dot),
-                );
-                window.paint_quad(fill(Bounds::new(origin, size(side, side)), color));
-            }
+            // One layer: hundreds of dots don't each take a place in the
+            // window's draw order.
+            window.paint_layer(bounds, |window| {
+                for &(x, y) in dots {
+                    let origin = point(
+                        bounds.origin.x + px(x as f32 * dot),
+                        bounds.origin.y + px(y as f32 * dot),
+                    );
+                    window.paint_quad(fill(Bounds::new(origin, size(side, side)), color));
+                }
+            });
         },
     )
     .w(px(width as f32 * dot))
@@ -422,35 +426,40 @@ pub fn banner(config: BannerConfig, scale: f32, reveal: f32) -> impl IntoElement
             let (pivot_x, pivot_y) = (w * 0.5, h * 0.32);
             let bloom = reveal / BLOOM_UNTIL;
             let side = px((dot * 0.55).max(1.0));
-            for (i, &(x, y)) in ART.rose.iter().enumerate() {
-                let open = smoothstep((bloom - ART.rose_at[i] * 0.75) / 0.25);
-                if open <= 0.0 {
-                    continue;
+            // One layer: the rose's dots and the wordmark's pixels are
+            // thousands of quads, which each took a place in the window's
+            // draw order on every frame the conversation drew.
+            window.paint_layer(bounds, |window| {
+                for (i, &(x, y)) in ART.rose.iter().enumerate() {
+                    let open = smoothstep((bloom - ART.rose_at[i] * 0.75) / 0.25);
+                    if open <= 0.0 {
+                        continue;
+                    }
+                    // Petals open outward as they appear.
+                    let unfold = 0.82 + 0.18 * open;
+                    let (dx, dy) = ((x as f32 - pivot_x) * unfold, (y as f32 - pivot_y) * unfold);
+                    let (rx, ry) = (pivot_x + dx * cos - dy * sin, pivot_y + dx * sin + dy * cos);
+                    let along = (x as f32 / w + y as f32 / h) * 0.5;
+                    let shine = if still {
+                        0.0
+                    } else {
+                        (1.0 - ((along - glint) / 0.12).abs()).max(0.0).powi(2) * 0.35
+                    };
+                    let base = Hsla {
+                        l: (rose_base.l * ART.rose_shade[i]).min(0.95),
+                        a: open,
+                        ..rose_base
+                    };
+                    let origin = point(
+                        bounds.origin.x + px(rx * dot),
+                        bounds.origin.y + px(ry * dot + bob),
+                    );
+                    window.paint_quad(fill(
+                        Bounds::new(origin, size(side, side)),
+                        lighten(base, shine),
+                    ));
                 }
-                // Petals open outward as they appear.
-                let unfold = 0.82 + 0.18 * open;
-                let (dx, dy) = ((x as f32 - pivot_x) * unfold, (y as f32 - pivot_y) * unfold);
-                let (rx, ry) = (pivot_x + dx * cos - dy * sin, pivot_y + dx * sin + dy * cos);
-                let along = (x as f32 / w + y as f32 / h) * 0.5;
-                let shine = if still {
-                    0.0
-                } else {
-                    (1.0 - ((along - glint) / 0.12).abs()).max(0.0).powi(2) * 0.35
-                };
-                let base = Hsla {
-                    l: (rose_base.l * ART.rose_shade[i]).min(0.95),
-                    a: open,
-                    ..rose_base
-                };
-                let origin = point(
-                    bounds.origin.x + px(rx * dot),
-                    bounds.origin.y + px(ry * dot + bob),
-                );
-                window.paint_quad(fill(
-                    Bounds::new(origin, size(side, side)),
-                    lighten(base, shine),
-                ));
-            }
+            });
         },
     )
     .w(rose_size.width)
@@ -464,30 +473,32 @@ pub fn banner(config: BannerConfig, scale: f32, reveal: f32) -> impl IntoElement
             let pen = ((reveal - PEN_FROM) / (1.0 - PEN_FROM)).clamp(0.0, 1.0);
             let pen = (0.5 - 0.5 * (pen * std::f32::consts::PI).cos()) * (1.0 + PEN_TAIL);
             let side = size(px(scale), px(scale));
-            for p in &ART.logo {
-                let since = pen - p.at;
-                let color = if p.shadow {
-                    // The shadow settles in once the ink above it has dried a little.
-                    Hsla {
-                        a: smoothstep((since - 0.04) / 0.07),
-                        ..shadow
+            window.paint_layer(bounds, |window| {
+                for p in &ART.logo {
+                    let since = pen - p.at;
+                    let color = if p.shadow {
+                        // The shadow settles in once the ink above it has dried a little.
+                        Hsla {
+                            a: smoothstep((since - 0.04) / 0.07),
+                            ..shadow
+                        }
+                    } else {
+                        let wet = 1.0 - (since / WET).clamp(0.0, 1.0);
+                        Hsla {
+                            a: smoothstep(since / 0.02),
+                            ..lighten(ink, wet * 0.75)
+                        }
+                    };
+                    if color.a <= 0.0 {
+                        continue;
                     }
-                } else {
-                    let wet = 1.0 - (since / WET).clamp(0.0, 1.0);
-                    Hsla {
-                        a: smoothstep(since / 0.02),
-                        ..lighten(ink, wet * 0.75)
-                    }
-                };
-                if color.a <= 0.0 {
-                    continue;
+                    let origin = point(
+                        bounds.origin.x + px(p.x as f32 * scale),
+                        bounds.origin.y + px(p.y as f32 * scale),
+                    );
+                    window.paint_quad(fill(Bounds::new(origin, side), color));
                 }
-                let origin = point(
-                    bounds.origin.x + px(p.x as f32 * scale),
-                    bounds.origin.y + px(p.y as f32 * scale),
-                );
-                window.paint_quad(fill(Bounds::new(origin, side), color));
-            }
+            });
         },
     )
     .w(logo_size.width)

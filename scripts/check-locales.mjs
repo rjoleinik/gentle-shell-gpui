@@ -8,9 +8,11 @@
 //
 // It also fails on hardcoded user-visible text: a string literal handed straight
 // to a text sink (`.label("…")`, `.child("…")`, `.tooltip("…")`, …) instead of
-// `language::text(cx, "…")`. What is allowed to stay a literal (brands, commands,
-// key names, untranslatable text, and the known untranslated debt) lives in
-// `scripts/locale-literals.allow.json`; see the comment in `checkLiterals`.
+// `language::text(cx, "…")`, and a dialog's buttons or a toast's text handed a
+// `label()`-style call that cooks the English itself (umbrella issue #856). What
+// is allowed to stay a literal (brands, commands, key names, untranslatable text,
+// and the known untranslated debt) lives in `scripts/locale-literals.allow.json`;
+// see the comment in `checkLiterals`.
 //
 // Run it with `node scripts/check-locales.mjs [ROOT]`; CI runs it on every pull
 // request. ROOT defaults to the current directory (the tests pass a temp tree).
@@ -113,7 +115,18 @@ function checkAskedKeys(catalogs, asked, problems) {
 // ---------------------------------------------------------------------------
 
 /** Method sinks: `.name("literal")`; the literal is the first argument. */
-const METHOD_SINKS = ["label", "child", "tooltip", "title", "placeholder", "description"];
+const METHOD_SINKS = [
+  "label",
+  "child",
+  "tooltip",
+  "title",
+  "placeholder",
+  "description",
+  // A dialog's buttons and its message, and a notice's text.
+  "ok_text",
+  "cancel_text",
+  "message",
+];
 /** Function sinks whose first argument is the text. */
 const FUNCTION_SINKS = [
   "PopupMenuItem::new",
@@ -124,6 +137,29 @@ const FUNCTION_SINKS = [
   "ui::tooltip",
   "ui::shimmer",
 ];
+/** Toast constructors: `Notification::info("literal")`, the literal is the message. */
+const NOTIFICATION_SINKS = ["info", "warning", "success", "error"];
+
+/**
+ * Sinks whose first argument is judged, not only read for a literal: a dialog's
+ * buttons and a toast's text must come from the catalog.
+ *
+ * A literal in one of these is caught by the scan above. What it cannot see is a
+ * `label()`-style call that cooks the English somewhere else, so the checker
+ * passed while the dialog showed untranslated text (#856). These sinks get the
+ * extra rule in `englishText`.
+ */
+const STRICT_ARGUMENT_SINKS = [
+  { name: ".ok_text(", re: /\.ok_text\(/g },
+  { name: ".cancel_text(", re: /\.cancel_text\(/g },
+  ...NOTIFICATION_SINKS.map((name) => ({
+    name: `Notification::${name}(`,
+    re: new RegExp(`(?<!\\w)Notification::${name}\\(`, "g"),
+  })),
+];
+
+/** Calls that cook English text instead of asking the catalog. */
+const ENGLISH_TEXT_CALLS = ["label", "title", "name", "display", "to_string"];
 
 /** Rust source as token ranges: comments blanked, string contents hidden. */
 function lex(source) {
@@ -250,6 +286,57 @@ function lineOf(source, offset) {
   return line;
 }
 
+/**
+ * The offsets of the first argument of a call whose `(` ends at `from`, in
+ * masked source (`from` at the end of the opening `(`).
+ */
+function firstArgument(masked, from) {
+  let depth = 0;
+  for (let i = from; i < masked.length; i++) {
+    const c = masked[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") {
+      if (depth === 0) return [from, i];
+      depth--;
+    } else if (c === "," && depth === 0) return [from, i];
+  }
+  return [from, masked.length];
+}
+
+/** A first argument without its outer `&`, `&mut` and trailing `.clone()`/`.into()`. */
+function bareArgument(argument) {
+  let text = argument.trim().replace(/\s+/g, " ");
+  for (;;) {
+    const before = text;
+    text = text
+      .replace(/^&\s*(?:mut\s+)?/, "")
+      .replace(/\.\s*(?:clone|into)\s*\(\s*\)$/, "")
+      .trim();
+    if (text === before) return text;
+  }
+}
+
+/**
+ * The `label()`-style expression a first argument hands over, or null.
+ *
+ * Only the shapes the checker is sure about: the argument itself is a
+ * `.label()`/`.title()`/`.name()`/`.display()`/`.to_string()` call, a path
+ * function with one of those names (`Choice::label(…)`), or the same called
+ * bare. A `label_key()` is a catalog key and stays allowed, and anything else
+ * (a variable, a field, `language::text(…)`, a placeholder-only `format!(…)`)
+ * is left alone: this rule catches a known hole, it does not prove every
+ * argument.
+ */
+function englishText(argument) {
+  const text = bareArgument(argument);
+  for (const name of ENGLISH_TEXT_CALLS) {
+    if (new RegExp(`\\.\\s*${name}\\s*\\(\\s*\\)\\s*$`).test(text)) return text;
+    if (new RegExp(`\\b[A-Za-z_]\\w*::${name}\\s*\\(`).test(text)) return text;
+    if (new RegExp(`^${name}\\s*\\(`).test(text)) return text;
+  }
+  return null;
+}
+
 /** Every text-sink literal in one source file that is not an exception. */
 function scanSource(source, path, allow) {
   const { masked, strings } = lex(source);
@@ -263,6 +350,12 @@ function scanSource(source, path, allow) {
     ...FUNCTION_SINKS.map((name) => ({
       name: `${name}(`,
       re: new RegExp(`(?<![\\w:])${name.replace(/[.:]/g, "\\$&")}\\(\\s*(?:format!\\(\\s*)?"`, "g"),
+    })),
+    // `Notification::info("text")`, also under the path spelled out in full
+    // (`gpui_kit::component::notification::Notification::success(…)`).
+    ...NOTIFICATION_SINKS.map((name) => ({
+      name: `Notification::${name}(`,
+      re: new RegExp(`(?<!\\w)Notification::${name}\\(\\s*(?:format!\\(\\s*)?"`, "g"),
     })),
     // `ui::hint([keys], "text")`: the text is the second argument.
     { name: "ui::hint(", re: /(?<![\w:])ui::hint\(\s*\[[^\]]*\]\s*,\s*"/g },
@@ -279,6 +372,16 @@ function scanSource(source, path, allow) {
       const literal = unescape(raw);
       if (isException(literal, allow)) continue;
       found.push({ file: path, line: lineOf(source, quote), literal, sink: name });
+    }
+  }
+  for (const { name, re } of STRICT_ARGUMENT_SINKS) {
+    for (const m of masked.matchAll(re)) {
+      if (skipped.some(([from, to]) => m.index >= from && m.index < to)) continue;
+      const [from, to] = firstArgument(masked, m.index + m[0].length);
+      if (englishText(masked.slice(from, to)) === null) continue;
+      const expression = source.slice(from, to).trim().replace(/\s+/g, " ");
+      const start = from + masked.slice(from, to).search(/\S/);
+      found.push({ file: path, line: lineOf(source, start), literal: expression, sink: name, label: true });
     }
   }
   return found.sort((a, b) => a.line - b.line);
@@ -319,7 +422,9 @@ function readAllow(root, problems) {
  * - `known_untranslated`: `{file, literal}` for real English text still to translate.
  *   The list can only shrink: an entry whose literal no longer exists fails the check.
  *
- * An entry covers every occurrence of that literal in that file.
+ * An entry covers every occurrence of that literal in that file. Its `literal` is
+ * the text itself, or, for a `label()`-style argument, the expression as written
+ * (`LastTabClose::CloseWorkspace.label()`).
  * Returns `{ findings, count }`; `problems` receives the messages.
  */
 export function checkLiterals(root, problems, paths = sourceFiles(root)) {
@@ -340,10 +445,19 @@ export function checkLiterals(root, problems, paths = sourceFiles(root)) {
     }
   }
   for (const f of findings) {
-    problems.push(
-      `${f.file}:${f.line}: hardcoded text ${JSON.stringify(f.literal)} in ${f.sink}…); ` +
-        `use language::text(cx, "…") and add the key to every file in ${LOCALES}/`,
-    );
+    const where = `${f.file}:${f.line}`;
+    if (f.label) {
+      problems.push(
+        `${where}: hardcoded text via ${JSON.stringify(f.literal)} in ${f.sink}…); ` +
+          `a label() call carries English, so no catalog can translate it: use ` +
+          `language::text(cx, "…") and add the key to every file in ${LOCALES}/`,
+      );
+    } else {
+      problems.push(
+        `${where}: hardcoded text ${JSON.stringify(f.literal)} in ${f.sink}…); ` +
+          `use language::text(cx, "…") and add the key to every file in ${LOCALES}/`,
+      );
+    }
   }
   for (const [key, entry] of listed) {
     if (!used.has(key)) {

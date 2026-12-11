@@ -28,8 +28,31 @@ const STDERR_LINES: usize = 40;
 
 impl SessionView {
     /// Apply a batch of backend messages in order, then sync the view and
-    /// repaint once.
+    /// repaint at once (tests feed batches this way).
+    #[cfg(test)]
     pub(super) fn handle_batch(
+        &mut self,
+        batch: impl IntoIterator<Item = Incoming>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_batch(batch, window, cx);
+        cx.notify();
+    }
+
+    /// [`Self::handle_batch`] for the backend's stream: the repaint comes at
+    /// the stream's pace ([`crate::shared::ui::repaint_stream`]).
+    pub(super) fn stream_batch(
+        &mut self,
+        batch: impl IntoIterator<Item = Incoming>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_batch(batch, window, cx);
+        crate::shared::ui::repaint_stream(self, |this| &mut this.stream_pace, cx);
+    }
+
+    fn apply_batch(
         &mut self,
         batch: impl IntoIterator<Item = Incoming>,
         window: &mut Window,
@@ -48,7 +71,6 @@ impl SessionView {
         }
         self.sync_view(cx);
         self.sync_chrome(cx);
-        cx.notify();
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
@@ -123,7 +145,11 @@ impl SessionView {
                     }
                 }
             }
-            Some(pi_rpc::remote::RECONNECTING) => self.reconnecting = true,
+            Some(pi_rpc::remote::RECONNECTING) => {
+                self.reconnecting = true;
+                self.waking = None;
+                self.wake_asked = false;
+            }
             Some("session_info_changed") => {
                 self.session_name = event["name"].as_str().map(str::to_string);
             }
@@ -280,18 +306,15 @@ impl SessionView {
                     if let Some(capture) = &mut self.capture {
                         capture.offer(level, &message, Instant::now());
                     }
-                    // Info goes to the notification center only; warnings and
-                    // errors also toast.
-                    if level != NoticeLevel::Info && (error || self.extension.first_toast(&message))
-                    {
-                        let note = if error {
-                            Notification::error(message.clone())
-                        } else {
-                            Notification::warning(message.clone())
-                        };
+                    // Only a failure the extension cannot get past reaches
+                    // the user unasked: a toast, and a row behind the bell.
+                    // Info and warnings interrupt nothing: a running
+                    // command's result card and the usage chip carry them.
+                    if error {
+                        let note = Notification::error(message.clone());
                         window.push_notification(Self::revealing(note, |_, _| {}, cx), cx);
+                        cx.emit(SessionEvent::Notice { level, message });
                     }
-                    cx.emit(SessionEvent::Notice { level, message });
                 }
             }
             UiMethod::SetStatus { key, text } => match text.filter(|t| !t.trim().is_empty()) {

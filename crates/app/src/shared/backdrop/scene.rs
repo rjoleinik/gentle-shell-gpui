@@ -21,25 +21,126 @@ pub const STRIDE: usize = 10;
 const FRAME_BUDGET: Duration = Duration::from_millis(250);
 /// Memory for the whole JS runtime.
 const MEMORY_LIMIT: usize = 64 << 20;
-/// The slowest a heavy scene drops to: 8 fps.
-const SLOWEST: Duration = Duration::from_millis(125);
+/// The most shapes a frame keeps; the rest aren't drawn. The window paints
+/// every shape again on each of its redraws (streamed text, a spinner), on
+/// the thread that answers the person: 60,000 shapes cost ~28 ms there per
+/// redraw, this many about 5. The built-in scenes draw under 10,000.
+pub const MAX_SHAPES: usize = 12_000;
+/// The most path points a frame keeps; a path past them isn't drawn.
+const MAX_POINTS: usize = 1 << 17;
+/// The longest a frame shows. A scene that costs more than its share of the
+/// CPU draws less often instead, down to this: even a frame at the
+/// `FRAME_BUDGET` then takes at most an eighth of a core.
+const SLOWEST: Duration = Duration::from_secs(2);
 /// How long before a frame is due its turn starts: the display shows a
 /// frame at its next refresh, so asking a little early lands on the refresh
-/// that is due instead of the one after it.
+/// that is due instead of the one after it. At most a sixteenth of the
+/// frame: a whole 5 ms off Fluid's 16.7 ms let a 160 Hz display show 85
+/// frames a second instead of 60.
 const SLACK: Duration = Duration::from_millis(5);
+
+/// [`SLACK`] for frames `interval` apart.
+fn slack(interval: Duration) -> Duration {
+    SLACK.min(interval / 16)
+}
+
 /// Failed frames in a row before the scene is given up.
 const MAX_FAILURES: u32 = 3;
 
 /// One computed frame: `STRIDE` numbers per command, the x, y pairs its paths
 /// point into (`kit.js` documents both), where the theme's image sits in it
 /// (`[x, y, w, h]`, moved by its camera) and its effects' patches, for a
-/// window of `size`.
+/// window of `size`. `follows`: the frame before it drew the same shapes in
+/// the same order, so the window can move between the two ([`tween`]).
+/// `at`: when it was computed, the moment of the scene it shows.
 pub struct Frame {
     pub commands: Vec<f64>,
     pub points: Vec<f64>,
     pub image: Option<[f32; 4]>,
     pub patches: Vec<super::effects::Patch>,
     pub size: (f32, f32),
+    pub follows: bool,
+    pub at: Instant,
+}
+
+/// Whether `commands` and `points` draw the same shapes, in the same order,
+/// as `before`: the same command kinds, and paths over the same points.
+fn same_shapes(before: &Frame, commands: &[f64], points: &[f64]) -> bool {
+    before.commands.len() == commands.len()
+        && before.points.len() == points.len()
+        && before
+            .commands
+            .as_chunks::<STRIDE>()
+            .0
+            .iter()
+            .zip(commands.as_chunks::<STRIDE>().0)
+            .all(|(a, b)| a[0] == b[0] && (!matches!(a[0] as u32, 7 | 8) || a[1..3] == b[1..3]))
+}
+
+/// The numbers of a command (`kit.js`) that change in steps, not smoothly:
+/// colors, characters, the bold flag and a path's points.
+fn steps(op: u32, slot: usize) -> bool {
+    match op {
+        1 | 6 => slot == 6,
+        2 => slot == 5,
+        3 => matches!(slot, 4 | 5 | 7),
+        4 => slot == 4,
+        5 => matches!(slot, 6 | 7),
+        7 => matches!(slot, 1 | 2 | 4),
+        8 => matches!(slot, 1 | 2 | 4 | 5),
+        _ => true,
+    }
+}
+
+/// `to` moved `u` (0–1) of the way from `from`, which it [`Frame::follows`]:
+/// what changes in steps (colors, characters, effects) is `to`'s.
+pub fn tween(from: &Frame, to: &Frame, u: f32) -> Frame {
+    let u = f64::from(u.clamp(0., 1.));
+    let lerp = |a: f64, b: f64| a + (b - a) * u;
+    let mut commands = to.commands.clone();
+    for (c, a) in commands
+        .as_chunks_mut::<STRIDE>()
+        .0
+        .iter_mut()
+        .zip(from.commands.as_chunks::<STRIDE>().0)
+    {
+        let op = c[0] as u32;
+        for slot in 1..STRIDE {
+            if !steps(op, slot) {
+                c[slot] = lerp(a[slot], c[slot]);
+            }
+        }
+    }
+    // A subpath's end (NaN, closed flag) stays as it is.
+    let points = from
+        .points
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(to.points.as_chunks::<2>().0)
+        .flat_map(|(a, b)| {
+            if b[0].is_nan() {
+                *b
+            } else {
+                [lerp(a[0], b[0]), lerp(a[1], b[1])]
+            }
+        })
+        .collect();
+    let image = match (from.image, to.image) {
+        (Some(a), Some(b)) => Some(std::array::from_fn(|i| {
+            lerp(f64::from(a[i]), f64::from(b[i])) as f32
+        })),
+        (_, image) => image,
+    };
+    Frame {
+        commands,
+        points,
+        image,
+        patches: to.patches.clone(),
+        size: to.size,
+        follows: to.follows,
+        at: to.at,
+    }
 }
 
 /// What a scene reads of the shown conversation as `g.app` (`kit.js`).
@@ -55,11 +156,28 @@ pub struct AppState {
     pub compactions: u64,
 }
 
-/// The latest frame, and whether the window has yet to show it.
+/// The latest frame and the one before it, and whether the window has yet
+/// to show the latest.
 #[derive(Default)]
 struct Latest {
     frame: Option<Arc<Frame>>,
+    /// The two frames before it, oldest first, for the window to move
+    /// between ([`Scene::tweened`]).
+    earlier: Vec<Arc<Frame>>,
     fresh: bool,
+}
+
+impl Latest {
+    /// The window moves between these frames, drawing at its own rate:
+    /// tweens are on and a recent frame follows the one before it.
+    fn ticking(&self, tween: bool) -> bool {
+        tween
+            && self
+                .frame
+                .iter()
+                .chain(&self.earlier)
+                .any(|frame| frame.follows)
+    }
 }
 
 /// What the window tells the scene and the scene leaves for the window.
@@ -81,6 +199,9 @@ struct Shared {
     interval: AtomicU64,
     /// How often the person lets scenes draw.
     pace: Mutex<Pace>,
+    /// The window moves between frames that follow one another, so such
+    /// frames are computed at this pace instead (`None`: it doesn't).
+    tween: Mutex<Option<Pace>>,
     /// Turns of the scene's loop, so tests can see it rest.
     #[cfg(test)]
     turns: AtomicU64,
@@ -97,7 +218,8 @@ impl Shared {
     /// The least time between frames shown: the pace, less the slack that
     /// catches the display's refresh.
     fn gap(&self) -> Duration {
-        Duration::from_micros(self.interval.load(Ordering::Relaxed)).saturating_sub(SLACK)
+        let interval = Duration::from_micros(self.interval.load(Ordering::Relaxed));
+        interval.saturating_sub(slack(interval))
     }
 }
 
@@ -161,6 +283,7 @@ impl Scene {
             stop: AtomicBool::default(),
             interval: AtomicU64::default(),
             pace: Mutex::new(limit),
+            tween: Mutex::new(None),
             #[cfg(test)]
             turns: AtomicU64::default(),
         });
@@ -215,6 +338,55 @@ impl Scene {
             }
         }
         latest.frame.clone()
+    }
+
+    /// What the window shows while it moves between frames
+    /// ([`Latest::ticking`]), or `None` when it shows each frame as it comes.
+    /// It shows the scene a frame and a half behind, by the times the frames
+    /// were computed: between two frames that follow one another, the pair
+    /// and how far along (0–1); otherwise the frame due. So motion keeps an
+    /// even speed whenever frames arrive.
+    pub fn tweened(&self) -> Option<Shown> {
+        let latest = self.shared.latest.lock().unwrap();
+        if !latest.ticking(self.shared.tween.lock().unwrap().is_some()) {
+            return None;
+        }
+        let interval = Duration::from_micros(self.shared.interval.load(Ordering::Relaxed));
+        let shown = Instant::now().checked_sub(interval * 3 / 2)?;
+        let frames: Vec<&Arc<Frame>> = latest.earlier.iter().chain(&latest.frame).collect();
+        shown_at(&frames, shown)
+    }
+}
+
+/// A frame to show, and the next one with how far along (0–1) toward it.
+pub type Shown = (Arc<Frame>, Option<(Arc<Frame>, f32)>);
+
+/// What `frames` (oldest first) show at `shown`: the frame due, and the next
+/// one and how far along (0–1) when it follows the frame due.
+fn shown_at(frames: &[&Arc<Frame>], shown: Instant) -> Option<Shown> {
+    let first = *frames.first()?;
+    if shown <= first.at {
+        return Some((first.clone(), None));
+    }
+    for pair in frames.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        if shown <= to.at {
+            if !to.follows {
+                return Some((from.clone(), None));
+            }
+            let span = to.at.duration_since(from.at).as_secs_f32();
+            let along = shown.duration_since(from.at).as_secs_f32() / span.max(1e-3);
+            return Some((from.clone(), Some((to.clone(), along.min(1.)))));
+        }
+    }
+    Some(((*frames.last()?).clone(), None))
+}
+
+impl Scene {
+    /// The pace of frames that follow one another while the window moves
+    /// between them (`None`: it doesn't, and they keep the motion's pace).
+    pub fn set_tween(&self, tween: Option<Pace>) {
+        *self.shared.tween.lock().unwrap() = tween;
     }
 
     pub fn set_size(&self, width: f32, height: f32) {
@@ -328,6 +500,10 @@ impl Engine {
         };
         engine.arm(Duration::from_secs(2));
         engine.context.with(|ctx| -> Result<(), String> {
+            ctx.eval::<(), _>(format!(
+                "const __MAX_SHAPES = {MAX_SHAPES}, __MAX_POINTS = {MAX_POINTS};"
+            ))
+            .map_err(|e| js_error(&ctx, e))?;
             ctx.eval::<(), _>(KIT).map_err(|e| js_error(&ctx, e))?;
             // A block, so the scene's own names don't clash with the kit's;
             // opened on the first line so errors name the file's own lines.
@@ -470,18 +646,34 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                     .as_mut()
                     .map(|e| e.render(time, shown))
                     .unwrap_or_default();
-                *shared.latest.lock().unwrap() = Latest {
-                    frame: Some(Arc::new(Frame {
-                        commands,
-                        points,
-                        image,
-                        patches,
-                        size,
-                    })),
-                    fresh: true,
-                };
-                // Full: the window has yet to fetch the one it was told of.
-                let _ = ready.try_send(());
+                let mut latest = shared.latest.lock().unwrap();
+                let tween = shared.tween.lock().unwrap().is_some();
+                let ticking_before = latest.ticking(tween);
+                let previous = latest.frame.take();
+                let follows = previous
+                    .as_ref()
+                    .is_some_and(|p| p.size == size && same_shapes(p, &commands, &points));
+                latest.earlier.extend(previous);
+                let keep = latest.earlier.len().saturating_sub(2);
+                latest.earlier.drain(..keep);
+                latest.frame = Some(Arc::new(Frame {
+                    commands,
+                    points,
+                    image,
+                    patches,
+                    size,
+                    follows,
+                    at: started,
+                }));
+                latest.fresh = true;
+                // A window moving between frames already draws at its own
+                // rate and picks this one up: telling it would add a draw.
+                let quiet = ticking_before && latest.ticking(tween);
+                drop(latest);
+                if !quiet {
+                    // Full: the window has yet to fetch the one it was told of.
+                    let _ = ready.try_send(());
+                }
             }
             Err(err) => {
                 failures += 1;
@@ -496,23 +688,44 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         } else {
             (cost * 7 + spent) / 8
         };
-        let interval = pace(cost, *shared.pace.lock().unwrap());
+        // While the window moves between frames, they keep the tween's
+        // slower, steady pace.
+        let tween = *shared.tween.lock().unwrap();
+        let ticking = shared.latest.lock().unwrap().ticking(tween.is_some());
+        let limit = match tween {
+            Some(tween) if ticking => tween,
+            _ => *shared.pace.lock().unwrap(),
+        };
+        let interval = pace(cost, limit);
         shared
             .interval
             .store(interval.as_micros() as u64, Ordering::Relaxed);
         // The next frame starts no sooner than the pace allows, less the
-        // slack the window keeps to catch the display's refresh...
-        if let Some(rest) = interval.saturating_sub(SLACK).checked_sub(spent) {
-            std::thread::sleep(rest);
+        // slack the window keeps to catch the display's refresh. A heavy
+        // scene rests long, so the rest ends early for a new size, holding
+        // still, the conversation or the end (each wakes this thread)...
+        let due = started + interval.saturating_sub(slack(interval));
+        while let Some(rest) = due.checked_duration_since(Instant::now())
+            && shared.moving.load(Ordering::Relaxed)
+            && !shared.stop.load(Ordering::Relaxed)
+            && !shared.app_changed.load(Ordering::Relaxed)
+            && shared.size() == size
+        {
+            std::thread::park_timeout(rest);
         }
         // ...and only once this one is on screen: a frame nobody sees is
         // wasted work, and starting right after the window shows one keeps
-        // scene time in step with the display. A new size, holding still
-        // or the end stop the wait (each wakes this thread).
+        // scene time in step with the display. A window moving between
+        // frames shows each in turn, so they keep a steady pace instead. A
+        // new size, holding still or the end stop the wait (each wakes this
+        // thread).
         while shared.moving.load(Ordering::Relaxed)
             && !shared.stop.load(Ordering::Relaxed)
             && shared.size() == size
-            && shared.latest.lock().unwrap().fresh
+            && {
+                let latest = shared.latest.lock().unwrap();
+                latest.fresh && !latest.ticking(shared.tween.lock().unwrap().is_some())
+            }
         {
             std::thread::park();
         }
@@ -545,6 +758,139 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_window_shows_the_scene_by_when_each_frame_was_computed() {
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        // Frames computed 100 ms, then 180 ms apart (they don't arrive
+        // evenly); the third doesn't follow the second.
+        let frame = |at: Instant, follows: bool| {
+            Arc::new(Frame {
+                commands: Vec::new(),
+                points: Vec::new(),
+                image: None,
+                patches: Vec::new(),
+                size: (1., 1.),
+                follows,
+                at,
+            })
+        };
+        let (a, b, c) = (
+            frame(ms(0), true),
+            frame(ms(100), true),
+            frame(ms(280), false),
+        );
+        let frames = [&a, &b, &c];
+        let along = |shown: Instant| {
+            let (from, to) = shown_at(&frames, shown).unwrap();
+            (
+                from.at,
+                to.map(|(to, along)| (to.at, (along * 100.).round())),
+            )
+        };
+        // Before the first frame: the first, still.
+        assert_eq!(along(start), (ms(0), None));
+        // A quarter of the way from a to b: by the clock, not by frames.
+        assert_eq!(along(ms(25)), (ms(0), Some((ms(100), 25.))));
+        // c doesn't follow b: b shows until c is due, then c.
+        assert_eq!(along(ms(160)), (ms(100), None));
+        assert_eq!(along(ms(300)), (ms(280), None));
+    }
+
+    #[test]
+    fn frames_that_follow_one_another_tween_and_others_do_not() {
+        let frame = |commands: Vec<f64>, points: Vec<f64>| Frame {
+            commands,
+            points,
+            image: Some([0., 0., 100., 50.]),
+            patches: Vec::new(),
+            size: (800., 600.),
+            follows: true,
+            at: Instant::now(),
+        };
+        // A rect (x 0 → 10, color 0x111111 → 0x222222, alpha .2 → .6) and a
+        // path over two points and a subpath end.
+        let rect = |x: f64, color: f64, alpha: f64| [1., x, 0., 4., 4., 0., color, alpha, 0., 0.];
+        let path = [7., 0., 3., 1., 0xffffff as f64, 1., 0., 0., 0., 0.];
+        let a = frame(
+            [rect(0., 0x111111 as f64, 0.2), path].concat(),
+            vec![0., 0., 10., 10., f64::NAN, 1.],
+        );
+        let b = frame(
+            [rect(10., 0x222222 as f64, 0.6), path].concat(),
+            vec![20., 0., 30., 10., f64::NAN, 1.],
+        );
+        assert!(same_shapes(&a, &b.commands, &b.points));
+        let half = tween(&a, &b, 0.5);
+        assert_eq!(half.commands[1], 5.);
+        // Colors step: the frame being moved toward wins.
+        assert_eq!(half.commands[6], 0x222222 as f64);
+        assert!((half.commands[7] - 0.4).abs() < 1e-9);
+        // A path's points and line width move; its point range doesn't.
+        assert_eq!(&half.commands[10..14], &[7., 0., 3., 1.]);
+        assert_eq!(&half.points[..4], &[10., 0., 20., 10.]);
+        assert!(half.points[4].is_nan() && half.points[5] == 1.);
+        assert_eq!(half.image, Some([0., 0., 100., 50.]));
+
+        // Another shape count, or a path over other points: no tween.
+        assert!(!same_shapes(
+            &a,
+            &[rect(0., 0., 1.), rect(0., 0., 1.)].concat(),
+            &b.points
+        ));
+        let moved = [rect(10., 0., 1.), [7., 1., 2., 1., 0., 1., 0., 0., 0., 0.]].concat();
+        assert!(!same_shapes(&a, &moved, &b.points));
+    }
+
+    #[test]
+    fn a_heavy_scene_draws_less_often_instead_of_taking_more_cpu() {
+        let calm = Pace {
+            period: Duration::from_secs_f64(1. / 12.),
+            share: 0.08,
+        };
+        // Cheap: the motion's own rate.
+        assert_eq!(pace(Duration::from_millis(2), calm), calm.period);
+        // Heavy: a 100 ms frame keeps to 8% of a core, not 8 fps.
+        let heavy = pace(Duration::from_millis(100), calm).as_secs_f64();
+        assert!((heavy - 1.25).abs() < 1e-6, "{heavy}");
+        // At the frame budget, never rarer than one frame every `SLOWEST`.
+        assert_eq!(pace(FRAME_BUDGET * 4, calm), SLOWEST);
+    }
+
+    #[test]
+    fn a_frame_keeps_at_most_the_shape_and_point_limits() {
+        let shapes = "SCENES.x = { draw(g) { for (let i = 0; i < 50000; i++) g.rect(i % 900, i % 700, 2, 2, '#fff'); } }";
+        let engine = Engine::new(shapes, COLORS, 22.).unwrap();
+        let (commands, _) = engine.frame((900., 700.), 1., None).unwrap();
+        assert_eq!(commands.len(), MAX_SHAPES * STRIDE);
+
+        // An ASCII grid on a huge window: cells grow, and stay under the limit.
+        let grid = "const C = { bg: '#223344', fg: '#556677' }; SCENES.x = { cell: () => C };";
+        let engine = Engine::new(grid, COLORS, 22.).unwrap();
+        let (commands, _) = engine.frame((7680., 4320.), 1., None).unwrap();
+        assert!(
+            commands.len() / STRIDE < MAX_SHAPES,
+            "{}",
+            commands.len() / STRIDE
+        );
+
+        // A path past the point limit isn't drawn; the ones before it are.
+        let points = format!(
+            "SCENES.x = {{ draw(g) {{ const p = []; for (let i = 0; i < {}; i++) p.push(i % 900, i % 700); \
+             g.polyline([0, 0, 10, 10], '#fff'); g.polyline(p, '#fff'); }} }}",
+            MAX_POINTS
+        );
+        let engine = Engine::new(&points, COLORS, 22.).unwrap();
+        let (commands, points) = engine.frame((900., 700.), 1., None).unwrap();
+        let drawn: Vec<usize> = commands
+            .as_chunks::<STRIDE>()
+            .0
+            .iter()
+            .map(|c| super::super::subpaths(&points, c[1], c[2]).count())
+            .collect();
+        assert_eq!(drawn, [1, 0]);
     }
 
     #[test]

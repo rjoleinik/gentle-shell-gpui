@@ -487,7 +487,7 @@ fn preset_card(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::fg())
-                        .child(preset.label()),
+                        .child(language::text(cx, preset.label_key())),
                 )
                 .when(preset == LayoutPreset::Expanded, |d| {
                     d.child(ui::chip(default_chip, ui::muted()))
@@ -610,7 +610,7 @@ impl SettingsView {
                         .child(format!(
                             "{} {} · {}",
                             language::text(cx, "settings.appearance.layout.editing"),
-                            active.label(),
+                            language::text(cx, active.label_key()),
                             language::text(cx, "settings.appearance.layout.autosaved"),
                         )),
                 )

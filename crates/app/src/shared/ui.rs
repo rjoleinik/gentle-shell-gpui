@@ -474,6 +474,16 @@ pub fn terminal_mono() -> SharedString {
     chosen_or_default(&TERMINAL_FONT)
 }
 
+/// The caret blinks every half second and holds still, visible, after 10 s
+/// without typing, moving it or focusing the field (GTK's
+/// `gtk-cursor-blink-timeout`). The kit's default blinks forever, also while
+/// the window is behind others, and every blink redraws the whole window:
+/// two full frames a second with nothing else moving, which keeps an
+/// integrated GPU busy under a large window.
+const CARET_BLINK: gpui_kit::component::input::CursorBlink =
+    gpui_kit::component::input::CursorBlink::blinking(Duration::from_millis(500))
+        .with_idle_timeout(Duration::from_secs(10));
+
 /// Map the gpui-component theme onto the active palette so stock components
 /// match. Switches gpui-component's light/dark mode with the theme first.
 /// The interface size sets the font size, which gpui-component's root makes
@@ -592,6 +602,7 @@ pub fn apply_theme(cx: &mut App) {
         theme.mono_font_size = px(code_size * scale);
         theme.radius = px(8. * scale);
         theme.radius_lg = px(12. * scale);
+        theme.cursor_blink = CARET_BLINK;
     });
     // Windows only: the acrylic blur comes and goes with what shows through
     // (`themes::window_background`). After this update, so a window being
@@ -822,8 +833,46 @@ pub const fn platform_shortcut(mac: &'static str, other: &'static str) -> &'stat
 /// wherever focus is). A single chord shows before a sequence (the leader
 /// keys), and the binding that wins over the others; `None` when nothing
 /// runs it. Hand-written keys ([`shortcut`]) are only for keys no action
-/// is bound to.
+/// is bound to. Kept until the keymap changes: hints draw on every frame.
 pub fn action_keys(
+    action: &dyn gpui_kit::Action,
+    context: Option<&str>,
+    cx: &App,
+) -> Option<SharedString> {
+    type Known = Vec<(
+        Box<dyn gpui_kit::Action>,
+        Option<String>,
+        Option<SharedString>,
+    )>;
+    thread_local! {
+        static KNOWN: std::cell::RefCell<(Option<gpui_kit::KeymapVersion>, Known)> =
+            Default::default();
+    }
+    let version = cx.key_bindings().borrow().version();
+    KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        if known.0 != Some(version) {
+            *known = (Some(version), Vec::new());
+        }
+        if let Some((_, _, keys)) = known
+            .1
+            .iter()
+            .find(|(a, c, _)| a.partial_eq(action) && c.as_deref() == context)
+        {
+            return keys.clone();
+        }
+        let keys = read_action_keys(action, context, cx);
+        known.1.push((
+            action.boxed_clone(),
+            context.map(str::to_string),
+            keys.clone(),
+        ));
+        keys
+    })
+}
+
+/// [`action_keys`], read from the keymap.
+fn read_action_keys(
     action: &dyn gpui_kit::Action,
     context: Option<&str>,
     cx: &App,
@@ -1568,6 +1617,55 @@ pub(crate) fn live_clock() -> f32 {
 /// Where a loop of `period` seconds is now, 0..1.
 fn live_phase(period: f32) -> f32 {
     (live_clock() / period).fract()
+}
+
+/// Least time between two repaints a stream asks for (an agent's events, a
+/// terminal's output): ~30 a second, as smooth as live indicators. Output
+/// arriving faster (a build log, a token stream at 50+ events a second)
+/// gathers into one repaint instead of redrawing the whole window for each
+/// piece; the first piece after a pause shows at once.
+const STREAM_FRAME: Duration = SLOW_FRAME;
+
+/// When a view's stream last repainted, and whether a repaint is owed.
+#[derive(Default)]
+pub(crate) struct StreamPace {
+    painted: Option<std::time::Instant>,
+    owed: bool,
+}
+
+/// Repaint `view` for what its stream just applied: at once, or, within
+/// [`STREAM_FRAME`] of the last one, once that much time has passed (one
+/// repaint owed however much more arrives meanwhile). What arrived is
+/// applied already; only the drawing waits, so nothing that reacts to it
+/// (an exit, a reply) is held back.
+pub(crate) fn repaint_stream<T: 'static>(
+    view: &mut T,
+    pace: fn(&mut T) -> &mut StreamPace,
+    cx: &mut gpui_kit::Context<T>,
+) {
+    let state = pace(view);
+    if state.owed {
+        return;
+    }
+    let wait = state.painted.map_or(Duration::ZERO, |at| {
+        STREAM_FRAME.saturating_sub(at.elapsed())
+    });
+    if wait.is_zero() {
+        state.painted = Some(std::time::Instant::now());
+        cx.notify();
+        return;
+    }
+    state.owed = true;
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(wait).await;
+        let _ = this.update(cx, |view, cx| {
+            let state = pace(view);
+            state.owed = false;
+            state.painted = Some(std::time::Instant::now());
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// `window.request_animation_frame()`, counted by the resource diagnostics

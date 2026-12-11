@@ -12,9 +12,11 @@
 
 use gentle_core::remote_host::{RemoteHost, parse_listen, parse_port, parse_reach};
 use gentle_core::remote_machines::{HostOffer, NewMachine, THIS_MACHINE};
+use gentle_core::remote_tab_close::RemoteTabClose;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,9 +24,10 @@ use gpui_kit::*;
 use pi_rpc::remote::relay::{NotifyChannel, NtfySetting};
 
 use super::SettingsView;
-use super::layout::{control, field, section, setting, stacked};
+use super::layout::{control, field, section, section_described, setting, stacked};
 use crate::features::remote;
-use crate::shared::{language, qr, ui};
+use crate::features::workspace::remote_close;
+use crate::shared::{button::ActionButton, language, qr, ui};
 
 /// The fields a person types into, in the order shown.
 #[derive(Clone, Copy)]
@@ -79,6 +82,15 @@ impl Field {
                 ..setting
             },
         })
+    }
+}
+
+/// The catalog key of a choice's label.
+fn close_choice_label(choice: RemoteTabClose) -> &'static str {
+    match choice {
+        RemoteTabClose::Ask => "settings.remote.close_tab.choice_ask",
+        RemoteTabClose::End => "settings.remote.close_tab.choice_end",
+        RemoteTabClose::Leave => "settings.remote.close_tab.choice_leave",
     }
 }
 
@@ -213,6 +225,33 @@ impl RemoteUi {
 }
 
 impl SettingsView {
+    /// How closing a tab whose agent runs on another machine ends or leaves
+    /// it there: ask every time, end it there, or leave it running.
+    pub(super) fn remote_close_section(&self, cx: &mut Context<Self>) -> Div {
+        let choice = remote_close::choice(cx);
+        let labels: Vec<String> = RemoteTabClose::ALL
+            .iter()
+            .map(|choice| language::text(cx, close_choice_label(*choice)))
+            .collect();
+        let now = language::text(cx, "settings.remote.close_tab.now")
+            .replace("{}", &language::text(cx, close_choice_label(choice)));
+        section_described(
+            IconName::X,
+            language::text(cx, "settings.remote.close_tab.title"),
+            language::text(cx, "settings.remote.close_tab.description"),
+        )
+        .child(div().pt_2().child(ui::segmented(
+            "remote-close-tab",
+            &labels,
+            RemoteTabClose::ALL.iter().position(|each| *each == choice),
+            cx.listener(|_, index: &usize, _, cx| {
+                remote_close::set_choice(RemoteTabClose::ALL[*index], cx);
+                cx.notify();
+            }),
+        )))
+        .child(div().pt_2().text_xs().text_color(ui::muted()).child(now))
+    }
+
     /// Open on Remote access (the title bar's Host chip, the sidebar).
     pub(crate) fn show_remote_access(&mut self, cx: &mut Context<Self>) {
         self.navigate_to(super::navigation::SettingsPage::RemoteAccess, cx);
@@ -1001,6 +1040,10 @@ impl SettingsView {
                     sessions,
                     open_error,
                     host,
+                    machine
+                        .idle_timeout
+                        .as_ref()
+                        .map(|timeout| idle_timeout_row(&machine.saved.fingerprint, timeout, cx)),
                 )
             })
             .collect();
@@ -1023,23 +1066,31 @@ impl SettingsView {
                 })
             });
         let list_error = state.machines_error().map(str::to_string);
-        // This machine shows how its server stands only: its sessions list
-        // under Workspaces in the sidebar, where new ones start too.
+        // This machine's sessions list under Workspaces in the sidebar,
+        // where new ones start too.
         let rows: Vec<Div> = machines
-            .iter()
+            .into_iter()
             .enumerate()
-            .map(|(ix, (saved, connection, sessions, open_error, host))| {
-                v_flex()
-                    .child(self.machine_row(ix, saved, connection, *host, cx))
-                    .when(!saved.is_this_machine(), |rows| {
-                        rows.children(self.new_session_row(ix, saved, open_error.as_deref(), cx))
-                            .children(sessions.iter().enumerate().map(
-                                |(n, (id, title, status))| {
-                                    session_row((ix, n), saved, id, title, status.as_ref(), cx)
-                                },
+            .map(
+                |(ix, (saved, connection, sessions, open_error, host, idle_timeout))| {
+                    v_flex()
+                        .child(self.machine_row(ix, &saved, &connection, host, cx))
+                        .children(idle_timeout)
+                        .when(!saved.is_this_machine(), |rows| {
+                            rows.children(self.new_session_row(
+                                ix,
+                                &saved,
+                                open_error.as_deref(),
+                                cx,
                             ))
-                    })
-            })
+                            .children(
+                                sessions.iter().enumerate().map(|(n, (id, title, status))| {
+                                    session_row((ix, n), &saved, id, title, status.as_ref(), cx)
+                                }),
+                            )
+                        })
+                },
+            )
             .collect();
         // This computer's name there matters only when pairing.
         let pairing = matches!(
@@ -1310,7 +1361,78 @@ type Listed = (
     )>,
     Option<String>,
     HostPart,
+    Option<Div>,
 );
+
+const IDLE_TIMEOUT_CHOICES: [u64; 6] = [0, 300, 900, 1800, 3600, 7200];
+
+fn idle_timeout_label(seconds: u64, cx: &App) -> String {
+    match seconds {
+        0 => language::text(cx, "settings.remote.idle_timeout.off"),
+        300 | 900 | 1800 | 3600 => language::text(cx, "settings.remote.idle_timeout.minutes")
+            .replace("{}", &(seconds / 60).to_string()),
+        7200 => language::text(cx, "settings.remote.idle_timeout.two_hours"),
+        1 => language::text(cx, "settings.remote.idle_timeout.one_second"),
+        _ => language::text(cx, "settings.remote.idle_timeout.seconds")
+            .replace("{}", &seconds.to_string()),
+    }
+}
+
+fn idle_timeout_row(fingerprint: &str, timeout: &remote::IdleTimeout, cx: &App) -> Div {
+    let id = format!("idle-timeout:{fingerprint}");
+    let selected = timeout.seconds;
+    let label = match selected {
+        Some(seconds) => idle_timeout_label(seconds, cx),
+        None if timeout.error.is_some() => {
+            language::text(cx, "settings.remote.idle_timeout.unavailable")
+        }
+        None => language::text(cx, "settings.remote.idle_timeout.reading"),
+    };
+    let shown = format!("{id}:{label}");
+    let picker = ActionButton::new(SharedString::from(id.clone()))
+        .ghost()
+        .small()
+        .dropdown_caret(true)
+        .label(label);
+    let picker = if selected.is_none() || timeout.reading_or_saving() {
+        picker.disabled(true).into_any_element()
+    } else {
+        let fingerprint = fingerprint.to_string();
+        picker
+            .dropdown_menu(move |menu, _, cx| {
+                IDLE_TIMEOUT_CHOICES
+                    .into_iter()
+                    .fold(menu, |menu, seconds| {
+                        let fingerprint = fingerprint.clone();
+                        let label = idle_timeout_label(seconds, cx);
+                        menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                div()
+                                    .debug_selector(|| format!("idle-timeout-choice:{seconds}"))
+                                    .child(label.clone())
+                            })
+                            .checked(selected == Some(seconds))
+                            .on_click(move |_, _, cx| {
+                                remote::set_idle_timeout(&fingerprint, seconds, cx)
+                            }),
+                        )
+                    })
+            })
+            .into_any_element()
+    };
+    v_flex()
+        .debug_selector(|| id.clone())
+        .child(setting(
+            language::text(cx, "settings.remote.idle_timeout.title"),
+            Some(language::text(cx, "settings.remote.idle_timeout.hint").into()),
+            div().debug_selector(|| shown.clone()).child(picker),
+        ))
+        .children(timeout.error.as_ref().map(|error| {
+            let refused = format!("{id}:error:{error}");
+            status_line(IconName::CircleAlert, ui::danger(), error.clone())
+                .debug_selector(|| refused.clone())
+        }))
+}
 
 /// A machine's part as the host: whether its row offers Make host, and
 /// whether it is the host.

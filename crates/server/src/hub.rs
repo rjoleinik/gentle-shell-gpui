@@ -23,7 +23,7 @@
 //! is let go ([`Watching::fell_behind`]) and comes back for a fresh
 //! snapshot.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -169,7 +169,7 @@ impl Seen {
                     Activity::Working if !reached => Activity::Idle,
                     state => state,
                 };
-                json!({
+                let mut entry = json!({
                     "id": session.id,
                     "title": session.title,
                     "cwd": session.cwd,
@@ -177,7 +177,11 @@ impl Seen {
                     "since": session.since,
                     "error": session.error,
                     "restored": session.restored,
-                })
+                });
+                if session.hibernated {
+                    entry["hibernated"] = json!(true);
+                }
+                entry
             })
             .collect();
         json!({
@@ -210,6 +214,18 @@ pub enum Failure {
     Unreachable(String),
     /// The machine's server refused, and said why.
     Refused(String),
+    /// The connection does not advertise the required private bot API.
+    Unsupported(String),
+}
+
+struct Peer {
+    relay: Connection,
+    bot_definitions: bool,
+    bot_assignments: bool,
+    bot_assignment_replies: bool,
+    bot_assignment_runs: bool,
+    bot_activations: bool,
+    bot_delete: bool,
 }
 
 /// One machine the hub keeps connected.
@@ -219,7 +235,7 @@ struct Link {
     target: Target,
     seen: Mutex<Seen>,
     /// While connected; dropping it closes the connection.
-    connection: Mutex<Option<Connection>>,
+    connection: Mutex<Option<Peer>>,
     pending: Pending,
     /// Dropped to stop it: wakes its retry wait.
     wake: Mutex<Option<mpsc::Sender<()>>>,
@@ -242,7 +258,57 @@ impl Link {
         let (answer, answered) = mpsc::channel();
         self.pending.lock().unwrap().insert(id.to_string(), answer);
         let sent = match self.connection.lock().unwrap().as_ref() {
-            Some(connection) => connection.send(message).is_ok(),
+            Some(peer) => {
+                // Check the capabilities of the very connection used to send.
+                if matches!(
+                    message["type"].as_str(),
+                    Some("bot_assignment_reply_append" | "bot_assignment_reply_list")
+                ) && !peer.bot_assignment_replies
+                {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "private bot replies are not available on this connection".into(),
+                    ));
+                }
+                if matches!(
+                    message["type"].as_str(),
+                    Some("bot_assignment_start" | "bot_assignment_status")
+                ) && !peer.bot_assignment_runs
+                {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "private bot runs are not available on this connection".into(),
+                    ));
+                }
+                if matches!(
+                    message["type"].as_str(),
+                    Some("bot_activation_daily_get" | "bot_activation_daily_set")
+                ) && !peer.bot_activations
+                {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "private bot activations are not available on this connection".into(),
+                    ));
+                }
+                if message["type"] == "bot_delete" && !peer.bot_delete {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "private bot deletion is not available on this connection".into(),
+                    ));
+                }
+                let allowed = match message["type"].as_str() {
+                    Some("bot_list" | "bot_create") => peer.bot_definitions,
+                    Some("bot_assignment_list" | "bot_assignment_submit") => peer.bot_assignments,
+                    _ => true,
+                };
+                if !allowed {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "private bots are not available on this connection".into(),
+                    ));
+                }
+                peer.relay.send(message).is_ok()
+            }
             None => false,
         };
         let reply = if sent {
@@ -378,6 +444,261 @@ impl Hub {
             .find(|link| link.id == machine && !link.itself.load(Ordering::SeqCst))
             .cloned()
             .ok_or_else(|| Failure::Unknown(format!("there is no machine {machine:?}")))
+    }
+
+    /// Create `spec` on `machine`, and answer the definition the machine now
+    /// holds. Only a connection that advertised the private bot API takes it.
+    pub fn bot_create(&self, machine: &str, spec: &wire::BotSpec) -> Result<Value, Failure> {
+        let id = self.next("bot-create");
+        let reply = self.ask_bot(machine, &id, &wire::bot_create(&id, spec))?;
+        let Some(Ok(wire::BotReply::Created(bot))) = wire::parse_bot_reply(&reply, &id) else {
+            return Err(bad_bot_reply());
+        };
+        Ok(json!({
+            "machine": machine,
+            "bot": {
+                "id": bot.id, "name": bot.spec.name,
+                "cwd": bot.spec.cwd, "instructions": bot.spec.instructions,
+            },
+        }))
+    }
+
+    /// The owner's phone sees each bot's folder and instructions, as validated
+    /// from the relay's list; non-owners never reach this.
+    pub fn bots(&self, machine: &str) -> Result<Value, Failure> {
+        let id = self.next("bots");
+        let reply = self.ask_bot(machine, &id, &wire::bot_list(&id))?;
+        let Some(Ok(wire::BotReply::List(bots))) = wire::parse_bot_reply(&reply, &id) else {
+            return Err(bad_bot_reply());
+        };
+        let bots: Vec<_> = bots
+            .into_iter()
+            .map(|bot| {
+                json!({
+                    "id": bot.id, "name": bot.spec.name,
+                    "cwd": bot.spec.cwd, "instructions": bot.spec.instructions,
+                })
+            })
+            .collect();
+        Ok(json!({"machine": machine, "bots": bots}))
+    }
+
+    pub fn bot_history(&self, machine: &str, bot: &str) -> Result<Value, Failure> {
+        let id = self.next("bot-history");
+        let reply = self.ask_bot(
+            machine,
+            &id,
+            &json!({"type": "bot_assignment_list", "id": id, "botId": bot}),
+        )?;
+        if reply["type"] != "bot_assignments" || reply["botId"] != bot {
+            return Err(bad_bot_reply());
+        }
+        let records = reply["assignments"]
+            .as_array()
+            .filter(|records| records.len() <= wire::BOT_ASSIGNMENT_LIMIT)
+            .ok_or_else(bad_bot_reply)?;
+        let records = records
+            .iter()
+            .map(|record| serde_json::from_value::<wire::BotAssignment>(record.clone()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| bad_bot_reply())?;
+        let (mut ids, mut submissions) = (HashSet::new(), HashSet::new());
+        if !records.iter().all(|record| {
+            record.valid_for(bot)
+                && ids.insert(&record.id)
+                && submissions.insert(&record.submission_id)
+        }) {
+            return Err(bad_bot_reply());
+        }
+        let mut history = json!({"machine": machine, "botId": bot, "assignments": records});
+        // Older servers send no summaries; a malformed one is left out, not the list.
+        if let Some(runs) = reply["runs"].as_object() {
+            let runs: serde_json::Map<_, _> = records
+                .iter()
+                .filter_map(|record| {
+                    let run = run_summary(runs.get(&record.id)?)?;
+                    Some((record.id.clone(), Value::Object(run)))
+                })
+                .collect();
+            history["runs"] = runs.into();
+        }
+        Ok(history)
+    }
+
+    pub fn submit_bot_assignment(
+        &self,
+        machine: &str,
+        bot: &str,
+        submission: &str,
+        text: &str,
+    ) -> Result<Value, Failure> {
+        let id = self.next("bot-submit");
+        let reply = self.ask_bot(
+            machine,
+            &id,
+            &json!({
+                "type": "bot_assignment_submit", "id": id, "botId": bot,
+                "submissionId": submission, "text": text,
+            }),
+        )?;
+        if reply["type"] != "bot_assignment_submitted" {
+            return Err(bad_bot_reply());
+        }
+        let assignment: wire::BotAssignment =
+            serde_json::from_value(reply["assignment"].clone()).map_err(|_| bad_bot_reply())?;
+        if !assignment.valid_for(bot) || assignment.submission_id != submission {
+            return Err(bad_bot_reply());
+        }
+        Ok(json!({"machine": machine, "assignment": assignment}))
+    }
+
+    pub fn bot_assignment_replies(
+        &self,
+        machine: &str,
+        bot: &str,
+        assignment: &str,
+    ) -> Result<Value, Failure> {
+        let id = self.next("bot-replies");
+        let answer = self.ask_bot(
+            machine,
+            &id,
+            &json!({"type": "bot_assignment_reply_list", "id": id, "botId": bot, "assignmentId": assignment}),
+        )?;
+        if answer["type"] != "bot_assignment_replies"
+            || answer["botId"] != bot
+            || answer["assignmentId"] != assignment
+        {
+            return Err(bad_bot_reply());
+        }
+        let records = answer["replies"]
+            .as_array()
+            .filter(|records| records.len() <= wire::BOT_ASSIGNMENT_REPLY_LIMIT)
+            .ok_or_else(bad_bot_reply)?;
+        let mut ids = HashSet::new();
+        let replies = records
+            .iter()
+            .map(|record| {
+                let reply: wire::BotAssignmentReply =
+                    parse_bot_assignment_reply(record, bot, assignment)?;
+                if !ids.insert(reply.reply_id.clone()) {
+                    return Err(bad_bot_reply());
+                }
+                Ok(reply)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(
+            json!({"machine": machine, "botId": bot, "assignmentId": assignment, "replies": replies}),
+        )
+    }
+
+    pub fn append_bot_assignment_reply(
+        &self,
+        machine: &str,
+        bot: &str,
+        assignment: &str,
+        reply_id: &str,
+        text: &str,
+    ) -> Result<Value, Failure> {
+        let id = self.next("bot-reply");
+        let answer = self.ask_bot(
+            machine,
+            &id,
+            &json!({"type": "bot_assignment_reply_append", "id": id, "botId": bot,
+                "assignmentId": assignment, "replyId": reply_id, "text": text}),
+        )?;
+        if answer["type"] != "bot_assignment_reply_appended" {
+            return Err(bad_bot_reply());
+        }
+        let reply = parse_bot_assignment_reply(&answer["reply"], bot, assignment)?;
+        if reply.reply_id != reply_id {
+            return Err(bad_bot_reply());
+        }
+        Ok(json!({"machine": machine, "reply": reply}))
+    }
+
+    pub fn bot_assignment_run(
+        &self,
+        machine: &str,
+        bot: &str,
+        assignment: &str,
+        start: bool,
+    ) -> Result<Value, Failure> {
+        let kind = if start {
+            "bot_assignment_start"
+        } else {
+            "bot_assignment_status"
+        };
+        let id = self.next("bot-run");
+        let reply = self.ask_bot(
+            machine,
+            &id,
+            &json!({"type": kind, "id": id, "botId": bot, "assignmentId": assignment}),
+        )?;
+        let invalid = || Failure::Unreachable("unexpected private bot run reply".into());
+        let mut run = run_summary(&reply).ok_or_else(invalid)?;
+        if reply["type"] != "bot_assignment_run"
+            || reply["botId"] != bot
+            || reply["assignmentId"] != assignment
+        {
+            return Err(invalid());
+        }
+        run.insert("machine".into(), json!(machine));
+        run.insert("botId".into(), json!(bot));
+        run.insert("assignmentId".into(), json!(assignment));
+        Ok(Value::Object(run))
+    }
+
+    /// Delete the bot on `machine`; its conversations stay.
+    pub fn bot_delete(&self, machine: &str, bot: &str) -> Result<Value, Failure> {
+        let id = self.next("bot-delete");
+        let reply = self.ask_bot(
+            machine,
+            &id,
+            &json!({"type": "bot_delete", "id": id, "botId": bot}),
+        )?;
+        if reply != wire::bot_deleted(&id, bot) {
+            return Err(bad_bot_reply());
+        }
+        Ok(json!({"machine": machine, "botId": bot, "deleted": true}))
+    }
+
+    /// Read the bot's daily rule (with the machine's clock, when its server
+    /// tells it), or replace it with `set` (`null` turns it off).
+    pub fn bot_daily(
+        &self,
+        machine: &str,
+        bot: &str,
+        set: Option<&Value>,
+    ) -> Result<Value, Failure> {
+        let id = self.next("bot-daily");
+        let request = match set {
+            Some(daily) => {
+                json!({"type": "bot_activation_daily_set", "id": id, "botId": bot, "daily": daily})
+            }
+            None => json!({"type": "bot_activation_daily_get", "id": id, "botId": bot}),
+        };
+        let reply = self.ask_bot(machine, &id, &request)?;
+        let daily = &reply["daily"];
+        if reply["type"] != "bot_activation_daily"
+            || reply["botId"] != bot
+            || !(daily.is_null() || wire::BotDailyActivation::parse(daily).is_ok())
+        {
+            return Err(bad_bot_reply());
+        }
+        let mut answer = json!({"machine": machine, "botId": bot, "daily": daily});
+        // A newer server's read names its clock; an older one's doesn't.
+        if let Some(clock) = wire::MachineClock::parse(&reply["clock"]) {
+            answer["clock"] = json!(clock);
+        }
+        Ok(answer)
+    }
+
+    fn ask_bot(&self, machine: &str, id: &str, message: &Value) -> Result<Value, Failure> {
+        let reply = self.link(machine)?.ask(id, message)?;
+        if reply["type"] == "error" && reply["message"].is_string() {
+            return Err(refusal(&reply));
+        }
+        Ok(reply)
     }
 
     /// Start a session in `cwd` on `machine`: its id.
@@ -571,7 +892,7 @@ impl Hub {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|connection| connection.send(&wire::close(session)).is_ok());
+            .is_some_and(|peer| peer.relay.send(&wire::close(session)).is_ok());
         if sent {
             return Ok(());
         }
@@ -663,6 +984,58 @@ fn wanted(machines: &[Value]) -> Vec<(String, String, Target)> {
     wanted
 }
 
+/// The fields of an assignment run a phone may see, when `run` is well formed:
+/// its state, session and availability, and why it was not delivered or its
+/// session can't come back; `activity` only when it names one.
+fn run_summary(run: &Value) -> Option<serde_json::Map<String, Value>> {
+    let session = match run.get("sessionId")? {
+        Value::Null => None,
+        Value::String(id) if wire::saved_id(id) => Some(id),
+        _ => return None,
+    };
+    let available = run["sessionAvailable"].as_bool()?;
+    let state = run["state"].as_str()?;
+    let well_formed = match state {
+        "queued" => session.is_none(),
+        "notDelivered" => run["reason"].is_string(),
+        "unconfirmed" | "delivered" => session.is_some(),
+        _ => false,
+    };
+    if !well_formed || (available && session.is_none()) {
+        return None;
+    }
+    let mut summary = serde_json::Map::new();
+    summary.insert("state".into(), json!(state));
+    summary.insert("sessionId".into(), json!(session));
+    summary.insert("sessionAvailable".into(), json!(available));
+    for field in ["reason", "unavailableReason"] {
+        if let Some(reason) = run.get(field) {
+            summary.insert(field.into(), json!(reason.as_str()?));
+        }
+    }
+    if let Some(activity) = run["activity"].as_str().and_then(Activity::parse) {
+        summary.insert("activity".into(), json!(activity.as_str()));
+    }
+    Some(summary)
+}
+
+fn parse_bot_assignment_reply(
+    record: &Value,
+    bot: &str,
+    assignment: &str,
+) -> Result<wire::BotAssignmentReply, Failure> {
+    let reply: wire::BotAssignmentReply =
+        serde_json::from_value(record.clone()).map_err(|_| bad_bot_reply())?;
+    if !reply.valid_for(bot) || reply.assignment_id != assignment {
+        return Err(bad_bot_reply());
+    }
+    Ok(reply)
+}
+
+fn bad_bot_reply() -> Failure {
+    Failure::Unreachable("the machine did not confirm the private bot request".into())
+}
+
 /// The refusal in `reply`, an `error`.
 fn refusal(reply: &Value) -> Failure {
     Failure::Refused(
@@ -703,7 +1076,15 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     Target::This => Some(std::env::consts::OS.to_string()),
                     _ => plain::server_os(&hello).map(str::to_string),
                 };
-                *link.connection.lock().unwrap() = Some(connection);
+                *link.connection.lock().unwrap() = Some(Peer {
+                    relay: connection,
+                    bot_definitions: wire::supports_bot_definitions(&hello),
+                    bot_assignments: wire::supports_bot_assignments(&hello),
+                    bot_assignment_replies: hello["botAssignmentReplies"] == true,
+                    bot_assignment_runs: wire::supports_bot_assignment_runs(&hello),
+                    bot_activations: hello["botActivations"] == true,
+                    bot_delete: wire::supports_bot_delete(&hello),
+                });
                 if link.stopped.load(Ordering::SeqCst) {
                     link.connection.lock().unwrap().take();
                     return;
@@ -993,6 +1374,29 @@ mod tests {
             (&json!("connected"), &json!(10_000), &json!("linux"))
         );
         assert_eq!(entry["sessions"][0]["state"], "working");
+    }
+
+    #[test]
+    fn the_phone_feed_only_marks_hibernated_sessions() {
+        let mut seen = Seen::new();
+        seen.connected(1_000, None);
+        seen.listed(wire::parse_sessions(&json!({
+            "type": "sessions",
+            "sessions": [
+                {"id": "asleep", "title": "Asleep", "state": "idle", "hibernated": true},
+                {"id": "awake", "title": "Awake", "state": "idle"},
+            ],
+        })));
+
+        let entry = seen.to_json(THIS, "studio", true);
+        let sessions = entry["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["id"], "asleep");
+        assert_eq!(sessions[0]["state"], "idle");
+        assert_eq!(sessions[0]["hibernated"], true);
+        assert_eq!(sessions[1]["id"], "awake");
+        assert_eq!(sessions[1]["state"], "idle");
+        assert_eq!(sessions[1].get("hibernated"), None);
     }
 
     #[test]

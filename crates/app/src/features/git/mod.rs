@@ -125,6 +125,7 @@ fn on_machine(
     let exec = Exec {
         cwd: cwd.to_string_lossy().into_owned(),
         argv: std::iter::once("git")
+            .chain(crate::features::backend::NO_DAEMON)
             .chain(args.iter().copied())
             .map(str::to_string)
             .collect(),
@@ -502,7 +503,7 @@ pub(crate) mod tests {
         assert_eq!(
             asked(&heard),
             serde_json::json!({"type": "exec", "cwd": cwd,
-                "argv": ["git", "--literal-pathspecs", "add", "-A", "--", "new.txt"],
+                "argv": ["git", "-c", "core.fsmonitor=false", "--literal-pathspecs", "add", "-A", "--", "new.txt"],
                 "env": {"GIT_TERMINAL_PROMPT": "0"}, "timeoutMs": 600_000})
         );
         // A read asks with nothing added and the exec's own time.
@@ -511,7 +512,7 @@ pub(crate) mod tests {
         assert_eq!(
             asked(&heard),
             serde_json::json!({"type": "exec", "cwd": cwd,
-                "argv": ["git", "--no-optional-locks", "stash", "list", "--format=%gd"]})
+                "argv": ["git", "-c", "core.fsmonitor=false", "--no-optional-locks", "stash", "list", "--format=%gd"]})
         );
         // git's own refusal, as it says it here.
         assert_eq!(

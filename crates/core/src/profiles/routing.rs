@@ -11,7 +11,7 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 /// Routed by key only; they inherit Pi's persisted default (agents-config.ts).
 pub(super) const PROVIDER_REVIEW_ROLES: [&str; 2] = ["review-refuter", "review-validator"];
 /// lib/openai-fast-tier.ts `FAST_MODELS`.
-const FAST_MODELS: [&str; 8] = [
+const FAST_MODELS: [&str; 10] = [
     "gpt-5.6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
@@ -20,6 +20,8 @@ const FAST_MODELS: [&str; 8] = [
     "gpt-6-luna",
     "gpt-6.1-sol",
     "gpt-6.1-terra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
 ];
 
 /// One model from RPC `get_available_models`.
@@ -305,6 +307,26 @@ pub fn clamp_level(level: &str, supported: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ModelChoice, sort_like_shell};
+
+    /// Gentle Shell's `supportsOpenAIFast` list, provider included.
+    #[test]
+    fn fast_follows_the_shell_model_list() {
+        let model = |provider: &str, id: &str| ModelChoice {
+            provider: provider.into(),
+            id: id.into(),
+            name: id.into(),
+            reasoning: true,
+        };
+        for id in ["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol"] {
+            assert!(model("openai", id).supports_fast(), "openai/{id}");
+            assert!(
+                model("openai-codex", id).supports_fast(),
+                "openai-codex/{id}"
+            );
+        }
+        assert!(!model("openai", "gpt-4o").supports_fast());
+        assert!(!model("openrouter", "gpt-6.2-astra").supports_fast());
+    }
 
     #[test]
     fn models_sort_current_then_default_then_provider() {

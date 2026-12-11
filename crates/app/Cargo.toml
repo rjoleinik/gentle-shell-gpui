@@ -40,7 +40,7 @@ tar = "0.4"
 # its macOS and Linux builds come as .tar.xz (lzma-rs).
 fontdb = "0.23"
 lzma-rs = "0.3"
-rquickjs = "0.14.0"
+rquickjs = "0.15.0"
 # Theme scene previews for agents: a frame's shapes as SVG, rasterized to PNG
 # (the same resvg GPUI draws icons with).
 resvg = { version = "0.46", default-features = false, features = ["text", "raster-images"] }
@@ -92,6 +92,7 @@ raw-window-handle = "0.6"
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Media",

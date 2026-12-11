@@ -3,6 +3,10 @@
 //! session's `gentle-shell --mode rpc`, keeps it running whether or not a
 //! client is connected, and serves the session relay
 //! (`pi_rpc::remote::relay`) on a local socket only its owner can open.
+//! A session with nothing to do can be put to sleep (`hibernate`, `host.rs`
+//! `Server::hibernate`): its agent stops, its MCP servers with it, and it
+//! stays listed, asleep, saved as such, until a client attaches to it or
+//! writes to it, which starts the agent again on its own conversation.
 //! Other machines reach it over SSH: Gentle Shell Desktop runs
 //! `ssh HOST gentle-shell-server stdio`, which joins this socket, starting
 //! the server when none runs. With `--tailnet`, or switched on from this
@@ -28,6 +32,9 @@
 //! gentle-shell-server version
 //! ```
 
+mod activations;
+mod assignments;
+mod bots;
 mod bridge;
 mod engram;
 mod exec;

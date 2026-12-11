@@ -394,7 +394,10 @@ impl Render for MemoryView {
                                                         v_flex()
                                                     .gap_1p5()
                                                     .child(h_flex().child(ui::chip(
-                                                        section.kind.label(),
+                                                        language::text(
+                                                            cx,
+                                                            section.kind.label_key(),
+                                                        ),
                                                         color,
                                                     )))
                                                     .child(

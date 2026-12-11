@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -103,6 +103,13 @@ jobs:
           mkdir -p ~/apt-archives/partial
           APT="sudo apt-get -o Acquire::Retries=3 -o Dir::Cache::Archives=$HOME/apt-archives"
           $APT update
+          # The ubuntu-22.04 image ships libunwind-14-dev (via libc++-dev), and it
+          # Breaks: libunwind-dev, which libgstreamer1.0-dev depends on: apt fails
+          # with "held broken packages". Removing it first (libc++ follows; this
+          # build has no C++) lets apt solve, and the guard skips other images.
+          if dpkg -s libunwind-14-dev >/dev/null 2>&1; then
+            $APT remove -y libunwind-14-dev
+          fi
           $APT install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev \
@@ -185,7 +192,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}

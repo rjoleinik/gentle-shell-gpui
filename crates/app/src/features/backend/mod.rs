@@ -402,16 +402,25 @@ impl std::ops::Deref for Folder {
     }
 }
 
+/// What every git the app runs gets first: no file-system monitor. With
+/// `core.fsmonitor` on (Git for Windows offers it at install), one `git
+/// status` starts a `git fsmonitor--daemon` that outlives the command and
+/// the app, watching the whole folder; the app's polls left one behind in
+/// every repository and worktree it showed, each working through every file
+/// a build or test writes. The person's own git keeps theirs.
+pub const NO_DAEMON: [&str; 2] = ["-c", "core.fsmonitor=false"];
+
 /// `git` for the repository at `cwd`, run where `cwd`'s agents run (in a
 /// WSL distro instead of over `\\wsl.localhost`, which is slow), with `env`
-/// set; the caller adds the arguments. A folder the backend can't reach
-/// runs on this computer, the only place that can read it.
+/// set and [`NO_DAEMON`]; the caller adds the arguments. A folder the
+/// backend can't reach runs on this computer, the only place that can read
+/// it.
 pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
     let choice = for_tab(cwd);
     let launch = reach(&choice, cwd)
         .ok()
         .and_then(|folder| choice.launch(&folder));
-    match launch.as_deref() {
+    let mut command = match launch.as_deref() {
         Some([program, args @ ..]) => {
             let mut command = pi_rpc::command(program);
             command
@@ -426,7 +435,9 @@ pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
             command.current_dir(cwd).envs(env.iter().copied());
             command
         }
-    }
+    };
+    command.args(NO_DAEMON);
+    command
 }
 
 /// A path `git` printed for the repository at `cwd` (its top level, a

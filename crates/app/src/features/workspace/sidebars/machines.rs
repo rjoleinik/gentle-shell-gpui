@@ -130,7 +130,13 @@ impl Workspace {
                 (named
                     || !sessions.is_empty()
                     || !matching_open.is_empty()
-                    || !matching_detached.is_empty())
+                    || !matching_detached.is_empty()
+                    || machine
+                        .bots
+                        .listed
+                        .iter()
+                        .flatten()
+                        .any(|bot| found(&bot.spec.name)))
                 .then(|| {
                     (
                         machine.saved.clone(),
@@ -270,7 +276,9 @@ impl Workspace {
                         .debug_selector(|| "machine-terminals-error".into()),
                 );
             }
-            section = section.child(guide);
+            let bot_query = if found(&saved.name) { "" } else { &query };
+            section =
+                section.child(guide.children(self.bots_sidebar(&saved.fingerprint, bot_query, cx)));
         }
         Some(section)
     }
@@ -447,12 +455,10 @@ impl Workspace {
         let here = machine == gentle_core::remote_machines::THIS_MACHINE;
         self.panes.iter().find_map(|(id, pane)| {
             let view = pane.session.as_ref()?.read(cx);
-            let found = if here {
-                view.served() == Some(session)
-            } else {
-                view.remote_session()
-                    .is_some_and(|at| at.machine == machine && at.session == session)
-            };
+            let found = (here && view.served() == Some(session))
+                || view
+                    .remote_session()
+                    .is_some_and(|at| at.machine == machine && at.session == session);
             found.then_some(*id)
         })
     }
@@ -830,6 +836,7 @@ impl Workspace {
             Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
             Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
             Some(Tone::Error) => Some(super::failed_agent_status()),
+            Some(Tone::Asleep) => Some(super::asleep_agent_status()),
             Some(Tone::Quiet) | None => None,
         };
         let title = at.title.clone();
@@ -924,7 +931,7 @@ impl Drop for Scratch {
 }
 
 #[cfg(test)]
-mod launcher_tests {
+pub(super) mod launcher_tests {
     use super::super::super::{Overlay, Space, TabLayout, render::tests::drawn_workspace};
     use super::{PaneKind, SavedMachine, Scratch, TerminalInfo, remote};
     use gentle_core::remote_machines::{SshAddress, TailnetAddress};
@@ -2518,7 +2525,72 @@ mod launcher_tests {
         assert_eq!(count(&mut cx), before + 1);
     }
 
-    fn relay_pair() -> (Connection, Connection) {
+    #[gpui_kit::test]
+    fn a_tab_with_a_remote_session_listed_asleep_marks_it_asleep(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::{Activity, SessionInfo};
+        use remote::{OpenSession, SessionRef};
+
+        let (workspace, mut cx) = drawn_workspace(
+            cx,
+            Space::new("app".into(), std::env::temp_dir()),
+            1280.,
+            1.,
+        );
+        let studio = SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "ssh://me@studio".into(),
+        };
+        let (desktop, _relay) = relay_pair();
+        cx.update(|window, cx| {
+            remote::load(None, None, false, cx);
+            let mut session = SessionInfo::named("s1", "agent");
+            session.activity = Some(Activity::Idle);
+            session.hibernated = true;
+            remote::serve_machine(
+                studio.clone(),
+                desktop,
+                &serde_json::json!({}),
+                vec![session],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(
+                    &OpenSession(SessionRef {
+                        machine: studio.fingerprint,
+                        machine_name: studio.name,
+                        session: "s1".into(),
+                        title: "agent".into(),
+                    }),
+                    window,
+                    cx,
+                );
+                assert!(
+                    ws.tab_asleep(ws.tab().unwrap(), cx),
+                    "the remote session has no strip asleep mark"
+                );
+
+                // The remote pane lists under Machines when focused. In a split
+                // with a local pane focused, the whole tab also lists under its workspace.
+                let root = ws.root();
+                ws.tile(Some((PaneKind::Terminal, root)), window, cx);
+                let tab = ws.tab().unwrap();
+                let entry = ws
+                    .sidebar_tabs(ws.current, cx)
+                    .into_iter()
+                    .find(|row| row.id == tab.id)
+                    .unwrap();
+                assert!(
+                    entry.asleep,
+                    "the remote session has no sidebar asleep mark"
+                );
+                assert!(!entry.failed);
+            });
+        });
+    }
+
+    pub(in crate::features::workspace::sidebars) fn relay_pair() -> (Connection, Connection) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let desktop = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (relay, _) = listener.accept().unwrap();
@@ -2528,7 +2600,10 @@ mod launcher_tests {
         )
     }
 
-    fn next_record(cx: &mut VisualTestContext, relay: &Connection) -> serde_json::Value {
+    pub(in crate::features::workspace::sidebars) fn next_record(
+        cx: &mut VisualTestContext,
+        relay: &Connection,
+    ) -> serde_json::Value {
         let deadline = Instant::now() + Duration::from_secs(5);
         let incoming = relay.incoming();
         loop {
@@ -2541,7 +2616,7 @@ mod launcher_tests {
         }
     }
 
-    fn redraw_until(
+    pub(in crate::features::workspace::sidebars) fn redraw_until(
         cx: &mut VisualTestContext,
         mut ready: impl FnMut(&mut VisualTestContext) -> bool,
     ) {
@@ -2660,9 +2735,13 @@ mod launcher_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use gpui_kit::TestAppContext;
+    use gpui_kit::component::WindowExt as _;
     use pi_rpc::remote::relay::SessionInfo;
 
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
+    use gentle_core::remote_tab_close::RemoteTabClose;
+
+    use super::super::super::remote_close;
     use super::super::super::render::tests::drawn_workspace;
     use super::super::super::{Space, Tab, TabState};
     use super::{Placement, SavedMachine, SessionRef, remote};
@@ -2722,6 +2801,16 @@ mod tests {
             }
         });
         (connection, received)
+    }
+
+    /// Nothing that lets go of a session (`close` or `detach`) was sent.
+    fn lets_go_nothing(received: &std::sync::mpsc::Receiver<serde_json::Value>) {
+        while let Ok(message) = received.try_recv() {
+            assert!(
+                !matches!(message["type"].as_str(), Some("close" | "detach")),
+                "the tab let go of its session: {message}"
+            );
+        }
     }
 
     /// The next `close` or `detach` sent, whichever comes first: how a tab
@@ -2879,6 +2968,10 @@ mod tests {
                 ws.close_tab(index, window, cx);
             })
         });
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "a server that offers undo is never asked about"
+        );
         assert_eq!(
             let_go(&received),
             serde_json::json!({"type": "close", "session": "far", "undo": 300})
@@ -2895,9 +2988,9 @@ mod tests {
     }
 
     /// A server from before the undo window stops an agent on any `close`:
-    /// closing its tab only detaches, as it did then, and the session stays.
+    /// closing its tab asks first, and "End it" sends the plain close.
     #[gpui_kit::test]
-    fn closing_a_tab_of_a_server_without_undo_only_detaches(cx: &mut TestAppContext) {
+    fn closing_a_tab_of_a_server_without_undo_asks_and_ends_it_plainly(cx: &mut TestAppContext) {
         let scratch = Scratch(std::env::temp_dir().join(format!(
             "gentle-no-undo-{}-{:?}",
             std::process::id(),
@@ -2930,9 +3023,14 @@ mod tests {
                 ws.close_tab(index, window, cx);
             })
         });
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "a server without undo asks before closing"
+        );
+        answer_close(&workspace, &mut cx, RemoteTabClose::End, false);
         assert_eq!(
             let_go(&received),
-            serde_json::json!({"type": "detach", "session": "far"})
+            serde_json::json!({"type": "close", "session": "far"})
         );
         let listed = cx.update(|_, cx| {
             remote::get(cx)
@@ -2975,6 +3073,294 @@ mod tests {
         let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
         cx.update(|_, cx| remote::serve_machine(saved, connection, &hello, sessions, cx));
         (workspace, cx, at, received)
+    }
+
+    /// Answer the question with `answer` for the workspace's first tab.
+    fn answer_close(
+        workspace: &gpui::Entity<super::super::super::Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+        answer: RemoteTabClose,
+        remember: bool,
+    ) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let id = ws.spaces[0].tabs[0].id;
+                ws.answer_remote_tab_close(0, id, answer, remember, window, cx);
+            })
+        });
+    }
+
+    /// "End it": a paired machine that doesn't offer undo gets a plain
+    /// close, the same one a detached row's × sends.
+    #[gpui_kit::test]
+    fn ending_a_paired_machines_tab_sends_its_close_without_undo(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-end-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        answer_close(&workspace, &mut cx, RemoteTabClose::End, false);
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "close", "session": "far"})
+        );
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            0,
+            "the tab closes once the agent is told"
+        );
+    }
+
+    /// "End it": a paired machine that offers the undo window gets the same
+    /// undoable close a server tab does.
+    #[gpui_kit::test]
+    fn ending_a_paired_machines_tab_sends_its_close_with_undo_when_offered(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-undo-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        answer_close(&workspace, &mut cx, RemoteTabClose::End, false);
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "close", "session": "far", "undo": 300})
+        );
+    }
+
+    /// "Leave it running": nothing is sent to the machine, and the tab
+    /// closes leaving its session detached.
+    #[gpui_kit::test]
+    fn leaving_a_paired_machines_tab_sends_no_close(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-leave-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        answer_close(&workspace, &mut cx, RemoteTabClose::Leave, false);
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "detach", "session": "far"})
+        );
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            0,
+            "the tab still closes"
+        );
+    }
+
+    /// A remembered answer skips the question and does what it says, for
+    /// both ending and leaving.
+    #[gpui_kit::test]
+    fn a_remembered_answer_skips_the_question(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-remember-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|_, cx| {
+            cx.set_global(remote_close::Choice(RemoteTabClose::End));
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "a remembered answer asks nothing"
+        );
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "close", "session": "far"})
+        );
+        // Its detach follows the close; consume it before the next tab.
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "detach", "session": "far"})
+        );
+
+        cx.update(|_, cx| {
+            cx.set_global(remote_close::Choice(RemoteTabClose::Leave));
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "detach", "session": "far"})
+        );
+    }
+
+    /// Cancel (also Escape) keeps the tab and sends nothing.
+    #[gpui_kit::test]
+    fn cancelling_the_question_keeps_the_tab(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-cancel-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.update(|window, cx| window.close_dialog(cx));
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            1,
+            "the tab stays"
+        );
+        lets_go_nothing(&received);
+    }
+
+    /// A tab of this app's own server keeps its undoable close and is never
+    /// asked about.
+    #[gpui_kit::test]
+    fn closing_a_served_tabs_tab_never_asks(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-served-no-ask-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs.push(served_tab(1, "closed", &root));
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let (connection, received) = recorded();
+        let sessions = vec![listed("closed", &root)];
+        cx.update(|_, cx| remote::serve_this_machine(connection, sessions, cx));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.ensure_tab_built(0, 0, window, cx);
+                ws.close_tab(0, window, cx);
+            })
+        });
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "close", "session": "closed", "undo": 300})
+        );
+    }
+
+    /// A paired machine (reached neither over SSH nor the tailnet), which
+    /// answers `hello` as its pairing host does, and its session `far` in a
+    /// workspace rooted in `root`.
+    fn paired_session(
+        cx: &mut TestAppContext,
+        scratch: &Scratch,
+        hello: &serde_json::Value,
+    ) -> (
+        gpui::Entity<super::super::super::Workspace>,
+        gpui_kit::VisualTestContext,
+        SessionRef,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let (workspace, mut cx) = drawn_workspace(cx, Space::new("app".into(), root), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let saved = SavedMachine {
+            name: "mac".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "SHA256:mac".into(),
+        };
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        let (connection, received) = recorded();
+        let sessions = vec![SessionInfo::named("far", "far")];
+        cx.update(|_, cx| remote::serve_machine(saved, connection, hello, sessions, cx));
+        (workspace, cx, at, received)
+    }
+
+    /// A paired machine's tab asks before closing: nothing is sent today, so
+    /// the person chooses to end the agent there or leave it running.
+    #[gpui_kit::test]
+    fn closing_a_paired_machines_tab_asks_before_ending_or_leaving_it(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-ask-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "the tab asks before closing"
+        );
+        lets_go_nothing(&received);
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            1,
+            "the tab waits for the answer"
+        );
     }
 
     /// Removing a workspace leaves the agents its servers run running,
@@ -3210,6 +3596,8 @@ mod tests {
         assert!(
             asked.contains(&serde_json::json!([
                 "git",
+                "-c",
+                "core.fsmonitor=false",
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
@@ -3685,7 +4073,11 @@ mod tests {
         });
         assert_eq!(shown(&mut cx).0, Some(picked.clone()));
 
-        // Closed, the session opened again: its own folder.
+        // Closed, the session opened again: its own folder. Leaving it
+        // running keeps it listed there, as this test needs to reopen it.
+        cx.update(|_, cx| {
+            cx.set_global(remote_close::Choice(RemoteTabClose::Leave));
+        });
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 ws.close_tab_by_id(remote_tab, window, cx);

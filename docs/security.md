@@ -14,6 +14,7 @@ No tool detects malicious code reliably. The checks narrow down what a person mu
 | CI, to steal or publish | Workflow changes, script injection, `pull_request_target` | Read-only token, no secrets on PRs, `zizmor`, Code Owners on `.github/` |
 | Releases | Pushing a `v*` tag publishes binaries that installed apps update to | Tag ruleset: only maintainers create `v*` tags |
 | Reviewers' eyes | Hidden Unicode that makes code read differently than it compiles | The risk report fails on bidirectional controls |
+| Users and contributors, through a comment | A fake fix on a bug report that ends in a command that downloads a script and runs it (`iex (irm …)`, `curl … \| sh`) | `comment-guard` deletes the ones it recognizes; the interaction limit keeps day-old accounts out |
 
 ## Remote host listener
 
@@ -61,7 +62,7 @@ The risk report lists sensitive files (CI, `build.rs`, `Cargo.*`, `packaging/`, 
 
 Also enforced in the workflows:
 
-- Every workflow runs with `permissions: contents: read` unless a job needs more: `release` writes, only on tags; `issue-claims` writes issues (assignees, labels, comments) for `/take` and `/drop`, without checking out or running code; and `solvers` comments on and closes PRs, and merges on `/solve` and edits the solvers list with the owner's token (`SOLVE_TOKEN`), running only the default branch's `.github/scripts/solvers.py`, never a PR's code.
+- Every workflow runs with `permissions: contents: read` unless a job needs more: `release` writes, only on tags; `issue-claims` writes issues (assignees, labels, comments) for `/take` and `/drop`, without checking out or running code; `comment-guard` writes issues and pull requests to delete a comment, or blank, close and lock an issue, that tells readers to download and run a script, running only the default branch's `.github/scripts/comment_guard.py` (`python3 .github/scripts/comment_guard.py --self-test` checks its rules); and `solvers` comments on and closes PRs, and merges on `/solve` and edits the solvers list with the owner's token (`SOLVE_TOKEN`), running only the default branch's `.github/scripts/solvers.py`, never a PR's code.
 - PRs use `pull_request`, never `pull_request_target`: a fork's code gets no secrets and a read-only token.
 - Actions are pinned to a commit SHA (a moved tag can't change what runs); Dependabot keeps them current ([`.github/dependabot.yml`](../.github/dependabot.yml)).
 - `actions/checkout` runs with `persist-credentials: false`, so later steps can't reuse the token.
@@ -103,5 +104,7 @@ Files can't enforce these; an admin of `Gentleman-Programming/gentle-shell-gpui`
 **Settings → Rules → Rulesets → New tag ruleset** (target: `v*`): restrict creations, updates and deletions; bypass only the people who publish releases. A `v*` tag publishes binaries that every installed app updates to.
 
 **Settings → Code security**: Dependency graph, Dependabot alerts, Dependabot security updates, Secret scanning with push protection, and **Private vulnerability reporting** (what [`SECURITY.md`](../SECURITY.md) points to).
+
+**Settings → Moderation → Interaction limits**: **Limit to existing users**, which keeps accounts younger than 24 hours from commenting or opening issues. It lasts six months at most, so renew it.
 
 **Collaborators and organization**: write access only for people who review; require two-factor authentication for the organization. Every owner in [`.github/CODEOWNERS`](../.github/CODEOWNERS) needs write access, or GitHub ignores the line.

@@ -471,6 +471,9 @@ impl SettingsView {
         if self.page != page {
             self.page = page;
             self.body_scroll.scroll_to_item(0);
+            if page == SettingsPage::RemoteAccess {
+                crate::features::remote::refresh_idle_timeouts(cx);
+            }
         }
         if page == SettingsPage::UpdatesNews && self.changelog.needs_load() {
             self.load_changelog(cx);

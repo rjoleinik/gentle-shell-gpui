@@ -437,6 +437,11 @@ impl SessionView {
     /// Ask for the subscription usage outside the render pass, at most once
     /// per [`PLAN_SEED_EVERY`] while the chip has nothing to show.
     fn ask_plan_usage(&self, cx: &mut Context<Self>) {
+        // Asking a sleeping session starts its agent: this is the tab asking
+        // on its own, so it waits for the session to be awake (`sleep.rs`).
+        if !self.asks_on_its_own() {
+            return;
+        }
         let now = std::time::Instant::now();
         if self
             .plan_seed_asked

@@ -25,6 +25,9 @@ use crate::shared::themes::Theme;
 
 /// The window a preview draws, in logical pixels.
 const WINDOW: (f32, f32) = (1280., 800.);
+/// A large screen (4K at 100 %) the cost is timed on too: a scene that grows
+/// with the window costs several times the preview's there.
+const LARGE: (f32, f32) = (3840., 2160.);
 /// The scene times shown, left to right, top to bottom.
 const MOMENTS: [f64; 4] = [2., 8., 20., 45.];
 /// Consecutive frames timed for the cost line, a second at 24 fps.
@@ -134,21 +137,29 @@ pub fn render(theme: &Theme) -> Option<Look> {
         Some((iw, ih)) => image_rect(WINDOW, (iw, ih), backdrop.camera.as_ref(), 20.)[2] / iw,
         None => 1.,
     };
-    let costs = timed(&engine, effects.as_mut(), shown);
+    let costs = timed(&engine, effects.as_mut(), shown, WINDOW);
     let average = costs.iter().sum::<Duration>() / costs.len().max(1) as u32;
     let worst = costs.iter().max().copied().unwrap_or_default();
-    let rate = |motion: super::Motion| 1. / pace(average, motion.pace()).as_secs_f64();
-    let (fps, fluid) = (rate(super::Motion::Smooth), rate(super::Motion::Fluid));
+    let rate = |cost: Duration, motion: super::Motion| 1. / pace(cost, motion.pace()).as_secs_f64();
+    let (fps, fluid) = (
+        rate(average, super::Motion::Smooth),
+        rate(average, super::Motion::Fluid),
+    );
+    let large = timed(&engine, effects.as_mut(), shown, LARGE);
+    let large = large.iter().sum::<Duration>() / large.len().max(1) as u32;
+    let large_fps = rate(large, super::Motion::Smooth);
     let _ = writeln!(
         report,
         "Moments: t = 2, 8, 20 and 45 s, left to right and top to bottom, each a 1280 x 800 window shown at half size.\n\
          Busiest frame: {} shapes, {} path points.\n\
          Frame cost: {:.1} ms on average, {:.1} ms at worst ({TIMED} frames).\n\
-         Runs at: {fps:.0} fps at Smooth (24 is the most; frames of 3 ms or less keep it) and {fluid:.0} fps at Fluid (60 is the most; 8 ms or less).",
+         Runs at: {fps:.0} fps at Smooth (20 is the most; frames of 2 ms or less keep it) and {fluid:.0} fps at Fluid (60 is the most; 8 ms or less).\n\
+         On a 3840 x 2160 window: {:.1} ms on average, {large_fps:.0} fps at Smooth.",
         busiest.0,
         busiest.1,
         average.as_secs_f64() * 1000.,
         worst.as_secs_f64() * 1000.,
+        large.as_secs_f64() * 1000.,
     );
     let mut notes = Vec::new();
     if !empty.is_empty() {
@@ -161,15 +172,22 @@ pub fn render(theme: &Theme) -> Option<Look> {
                 .join(", ")
         ));
     }
-    if busiest.0 > HEAVY {
+    if busiest.0 + 1 >= super::scene::MAX_SHAPES {
+        notes.push(format!(
+            "The frame reached the limit of {} shapes: what it draws past that isn't shown. Draw far fewer.",
+            super::scene::MAX_SHAPES
+        ));
+    } else if busiest.0 > HEAVY {
         notes.push(format!(
             "{} shapes in one frame is heavy; aim for a few hundred to about 2000.",
             busiest.0
         ));
     }
-    if fps < 23. {
+    if fps.min(large_fps) < 19. {
         notes.push(format!(
-            "At {fps:.0} fps motion looks choppy: precompute what doesn't change and draw fewer shapes."
+            "At {:.0} fps motion looks choppy{}: precompute what doesn't change and draw fewer shapes.",
+            fps.min(large_fps),
+            if large_fps < fps { " on a large screen" } else { "" }
         ));
     }
     for note in &notes {
@@ -258,14 +276,19 @@ pub fn refresh(themes: &[Theme], dir: &std::path::Path, drawn: &mut HashMap<Stri
     }
 }
 
-/// Time `TIMED` consecutive frames from t = 20 s, effects included (at the
-/// scale the preview shows the picture).
-fn timed(engine: &Engine, mut effects: Option<&mut Effects>, shown: f32) -> Vec<Duration> {
+/// Time `TIMED` consecutive frames from t = 20 s on a `size` window, effects
+/// included (at the scale the preview shows the picture).
+fn timed(
+    engine: &Engine,
+    mut effects: Option<&mut Effects>,
+    shown: f32,
+    size: (f32, f32),
+) -> Vec<Duration> {
     (0..TIMED)
         .filter_map(|i| {
             let started = Instant::now();
             let t = 20. + i as f64 / 24.;
-            engine.frame(WINDOW, t, None).ok()?;
+            engine.frame(size, t, None).ok()?;
             if let Some(effects) = effects.as_mut() {
                 effects.render(t, shown);
             }
@@ -864,7 +887,7 @@ mod tests {
         // The path's rectangle shows too.
         let [r, g, _, _] = pixel(&png, 550, 335);
         assert!(g > 200 && r < 60, "{r},{g}");
-        assert!(look.report.contains("Runs at: 24 fps"), "{}", look.report);
+        assert!(look.report.contains("Runs at: 20 fps"), "{}", look.report);
     }
 
     #[test]

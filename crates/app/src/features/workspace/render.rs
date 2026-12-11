@@ -217,6 +217,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("Workspace");
+        self.follow_bot_launches(window, cx);
         // Tabs opened since the last frame get their opening stamp.
         self.sync_tab_stamps();
         self.expire_tab_anchor();
@@ -597,7 +598,7 @@ impl Render for Workspace {
                                             this.open_empty_area_menu(event.position, window, cx);
                                         }),
                                     )
-                                    .children(self.render_workspace_chip(cx))
+                                    .child(self.render_workspace_chip(cx))
                                     // New tabs sit at the sidebar's foot (Agent,
                                     // Terminal) and on each rail workspace's +.
                                     .when(vertical_tabs, |row| {
@@ -1175,19 +1176,22 @@ pub(super) mod tests {
     use crate::shared::pane::{PaneKind, PaneTree};
     use gentle_core::sysmon::Reading;
 
-    /// A workspace drawn as its window's root, `width` px wide at `scale`
-    /// times the interface size.
+    /// The workspace view drawn as its window's root, `width` px wide at
+    /// `scale` times the interface size, with one saved workspace or none.
     pub(in crate::features::workspace) fn drawn_workspace(
         cx: &mut TestAppContext,
-        space: Space,
+        space: impl Into<Option<Space>>,
         width: f32,
         scale: f32,
     ) -> (Entity<Workspace>, VisualTestContext) {
         let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
         let found = slot.clone();
-        with_workspace(cx, vec![space], 0, move |_, _, cx| {
-            *found.borrow_mut() = Some(cx.entity())
-        });
+        with_workspace(
+            cx,
+            space.into().into_iter().collect(),
+            0,
+            move |_, _, cx| *found.borrow_mut() = Some(cx.entity()),
+        );
         let workspace = slot.borrow_mut().take().unwrap();
         cx.update(|cx| {
             crate::shared::themes::init(cx);

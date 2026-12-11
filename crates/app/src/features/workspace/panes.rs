@@ -1076,7 +1076,11 @@ impl Workspace {
             return;
         }
         if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
-            pane.item.focus.focus(window, cx);
+            // An agent waiting on a question hands the keyboard to it.
+            match &pane.session {
+                Some(session) => session.read(cx).keyboard_target(cx).focus(window, cx),
+                None => pane.item.focus.focus(window, cx),
+            }
         } else {
             self.focus.focus(window, cx);
         }
@@ -1906,24 +1910,49 @@ impl Workspace {
             self.close_unbuilt_tab(space, index, window, cx);
             return;
         }
-        let leaves = tab.leaves();
+        if self.ask_remote_close(space, index, window, cx) {
+            return;
+        }
+        let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
+        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+    }
+
+    /// Close tab `index` once its unsaved files and busy agents were settled:
+    /// ask "Close anyway?" when there are any, else close it now.
+    pub(super) fn close_tab_after_checks(
+        &mut self,
+        space: usize,
+        index: usize,
+        unsaved: Vec<SharedString>,
+        busy: Vec<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if unsaved.is_empty() && busy.is_empty() {
             self.request_tab_close(space, index, window, cx);
-        } else {
-            let id = tab.id;
-            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
-                // The tab may have moved while the dialog was open.
-                let index = this
-                    .spaces
-                    .get(space)
-                    .and_then(|s| s.tabs.iter().position(|t| t.id == id));
-                if let Some(index) = index {
-                    this.request_tab_close(space, index, window, cx);
-                }
-            });
+            return;
         }
+        let Some(id) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.get(index))
+            .map(|tab| tab.id)
+        else {
+            return;
+        };
+        let then = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            // The tab may have moved while the dialog was open.
+            let index = this
+                .spaces
+                .get(space)
+                .and_then(|s| s.tabs.iter().position(|t| t.id == id));
+            if let Some(index) = index {
+                this.request_tab_close(space, index, window, cx);
+            }
+        };
+        self.confirm_close(unsaved, busy, window, cx, then);
     }
 
     fn request_tab_close(

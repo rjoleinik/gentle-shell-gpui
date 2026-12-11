@@ -93,12 +93,13 @@ pub enum SectionKind {
 }
 
 impl SectionKind {
-    pub fn label(self) -> &'static str {
+    /// The catalog key naming this section ("What").
+    pub fn label_key(self) -> &'static str {
         match self {
-            Self::What => "What",
-            Self::Why => "Why",
-            Self::Where => "Where",
-            Self::Learned => "Learned",
+            Self::What => "memory.section.what",
+            Self::Why => "memory.section.why",
+            Self::Where => "memory.section.where",
+            Self::Learned => "memory.section.learned",
         }
     }
 }
@@ -452,6 +453,31 @@ mod tests {
         assert_eq!(status_target("🧠 unknown · offline"), target(None, None));
         assert_eq!(status_target("🧠 memory disabled"), None);
         assert_eq!(status_target("server ready"), None);
+    }
+
+    /// Each section's label is named in both languages, and English keeps
+    /// the word it showed before (the header Engram's format writes).
+    #[test]
+    fn section_labels_exist_in_both_languages_and_english_is_the_original() {
+        let catalog = crate::locale::Catalog::builtin();
+        for (kind, label) in [
+            (SectionKind::What, "What"),
+            (SectionKind::Why, "Why"),
+            (SectionKind::Where, "Where"),
+            (SectionKind::Learned, "Learned"),
+        ] {
+            assert_eq!(catalog.lookup("en", kind.label_key()), Some(label));
+            assert_ne!(
+                catalog.lookup("es", kind.label_key()),
+                None,
+                "{}",
+                kind.label_key()
+            );
+        }
+        assert_eq!(
+            catalog.lookup("es", SectionKind::What.label_key()),
+            Some("Qué")
+        );
     }
 
     #[test]

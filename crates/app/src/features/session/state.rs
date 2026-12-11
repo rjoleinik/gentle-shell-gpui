@@ -365,22 +365,6 @@ pub(super) struct ExtensionUi {
     pub(super) widgets: BTreeMap<String, Vec<String>>,
     /// Rate-limit usage extensions reported, by window (`seven_day`).
     pub(super) rate_limits: BTreeMap<String, view::RateLimit>,
-    /// When each warning toast was last shown, to drop repeats.
-    pub(super) recent_toasts: HashMap<String, Instant>,
-}
-
-impl ExtensionUi {
-    /// False when the same message toasted within the last ten minutes.
-    pub(super) fn first_toast(&mut self, message: &str) -> bool {
-        const WINDOW: Duration = Duration::from_secs(600);
-        self.recent_toasts.retain(|_, at| at.elapsed() < WINDOW);
-        if self.recent_toasts.contains_key(message) {
-            return false;
-        }
-        self.recent_toasts
-            .insert(message.to_string(), Instant::now());
-        true
-    }
 }
 
 /// What the agent is doing besides the conversation: its phase, queued
@@ -4418,6 +4402,9 @@ pub(in crate::features::session) mod desktop {
                             });
                             Applied::default()
                         }
+                        // A newer Gentle Shell's store this app never reads
+                        // (`pi_settings`, `mcp`, `claude_bridge`).
+                        Err(DesktopRpcError::UnknownConfigStore(_)) => Applied::default(),
                         Err(error) => report(Report::Failure(error)),
                     },
                     // The apply may have written any of these stores, and the
@@ -4491,7 +4478,7 @@ mod tests {
     use super::desktop::subscription::{Report as SubscriptionReport, Subscription};
     use super::desktop::supervision::{Agents, Report as SupervisionReport};
     use super::desktop::{self, Desktop, Report, Step};
-    use super::{ExtensionUi, ModelInfo, TodoIsland};
+    use super::{ModelInfo, TodoIsland};
     use crate::features::browser::CanvasNotice;
     use crate::features::profiles::{
         ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ProfileApply,
@@ -4531,14 +4518,6 @@ mod tests {
         assert!(!todo.open);
         assert_eq!((todo.motion_from, todo.motion_to), (0.0, 0.0));
         assert!(todo.tasks.is_empty());
-    }
-
-    #[test]
-    fn repeated_toasts_show_once() {
-        let mut ui = ExtensionUi::default();
-        assert!(ui.first_toast("Usage is high"));
-        assert!(!ui.first_toast("Usage is high"));
-        assert!(ui.first_toast("Something else"));
     }
 
     // Gentle Desktop's channel: the records below are the wire documents the
@@ -7744,6 +7723,28 @@ mod tests {
                 revision: Some("sha256:edited".into()),
             }]
         );
+    }
+
+    #[test]
+    fn config_change_of_a_store_the_app_does_not_read_is_ignored() {
+        // Gentle Shell 5.2 also watches `pi_settings`, `mcp` and
+        // `claude_bridge`; a change there is nothing for this app to re-read.
+        let mut desktop = config_ready();
+        let applied = desktop.config_apply(&desktop_widget(record(json!({
+            "schema": SCHEMA,
+            "kind": "event",
+            "seq": 2,
+            "event": "config_changed",
+            "data": {
+                "store": "pi_settings",
+                "scope": "global+project",
+                "revision": "sha256:edited",
+                "status": "ok",
+                "source": "external",
+            },
+        }))));
+        assert!(applied.sends.is_empty() && applied.report.is_none());
+        assert!(desktop.take_config_changes().is_empty());
     }
 
     #[test]

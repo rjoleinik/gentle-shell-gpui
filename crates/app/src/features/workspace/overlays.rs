@@ -14,7 +14,7 @@ impl Workspace {
     /// Show `overlay` and take the keyboard from the pane beneath it, so Esc
     /// (and typing) reach the screen and the workspace's CloseOverlay, never
     /// an agent's Abort or a terminal. `close_overlay` gives it back.
-    fn show_overlay(
+    pub(super) fn show_overlay(
         &mut self,
         overlay: Overlay,
         subscription: Subscription,
@@ -417,8 +417,10 @@ impl Workspace {
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
                     ExplorerEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
-                    // Only another machine's explorer offers it.
-                    ExplorerEvent::ShowInTab(_) | ExplorerEvent::Close => {}
+                    // Only another machine's explorer offers it; only a
+                    // picking one picks.
+                    ExplorerEvent::ShowInTab(_) | ExplorerEvent::Pick(_) | ExplorerEvent::Close => {
+                    }
                 }
             },
         );
@@ -1543,12 +1545,19 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::TestAppContext;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use gpui_kit::{
+        AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+        KeyBinding, ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext,
+        Window, WindowOptions, div, px,
+    };
 
     use gentle_core::commands::Screen;
 
     use super::super::tab_panel::tests::with_workspace;
-    use super::{Overlay, PaletteAction, PaneKind, SavedPane, Space};
+    use super::{CloseOverlay, Overlay, PaletteAction, PaneKind, SavedPane, Space, Workspace};
 
     /// S24: `/resume` picked in the palette (or routed from an agent's
     /// composer, which emits the same screen) opens the Sessions screen over
@@ -1589,6 +1598,135 @@ mod tests {
 
             ws.open_explorer(window, cx);
             assert!(!ws.focus.is_focused(window) && !pane.is_focused(window));
+            ws.close_overlay(window, cx);
+
+            ws.open_profiles(window, cx);
+            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A screen over the workspace and a field that took the keyboard from it
+    /// and that the next frame no longer renders, as Profiles' model search
+    /// does when its picker closes (and its name field when it is saved): the
+    /// node that held the keyboard is gone from the tree.
+    struct FieldProbe {
+        workspace: Entity<Workspace>,
+        field: FocusHandle,
+        shown: Rc<Cell<bool>>,
+    }
+
+    impl Render for FieldProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(self.workspace.clone())
+                .children(self.shown.get().then(|| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .track_focus(&self.field)
+                }))
+        }
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// A screen's field that took the keyboard can close without rendering
+    /// anything focusable in its place, and then nothing in the window has
+    /// focus: the screen takes the keyboard back, so Esc still reaches
+    /// CloseOverlay instead of doing nothing.
+    #[gpui::test]
+    fn a_screen_takes_the_keyboard_back_when_its_field_closes(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-overlay-field-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let shown = Rc::new(Cell::new(true));
+        let (window, screen) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                    let workspace = workspace.clone();
+                    let shown = shown.clone();
+                    cx.new(move |cx| FieldProbe {
+                        workspace,
+                        field: cx.focus_handle(),
+                        shown,
+                    })
+                })
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let field = cx.update(|_, cx| screen.read(cx).field.clone());
+        // The workspace's own listener, as the app registers it in
+        // `Workspace::new`.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let watching = Workspace::watch_lost_focus(window, cx);
+                ws._lifecycle.push(watching);
+            })
+        });
+        draw(&mut cx);
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_profiles(window, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert!(ws.overlay.is_some(), "Profiles is open");
+            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+        });
+
+        // Its field takes the keyboard, then the field closes: nothing
+        // focusable renders in its place.
+        cx.update(|window, cx| field.focus(window, cx));
+        draw(&mut cx);
+        cx.update(|window, _| assert!(field.is_focused(window)));
+        shown.set(false);
+        // The frame that drops the field hands the keyboard back, and the one
+        // after it draws the screen focused, so Esc has somewhere to go.
+        draw(&mut cx);
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).focus.is_focused(window),
+                "the screen took the keyboard back"
+            );
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Esc closed the screen"
+            );
         });
         std::fs::remove_dir_all(&root).unwrap();
     }

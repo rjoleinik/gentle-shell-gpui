@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import { markdown, tableCells, safeUrl } from '../rich.js';
+import { markdown, tableCells, safeUrl, setCopyLabels } from '../rich.js';
 import { layered, mermaidDiagram, timelineRows, lineDiff, htmlDocument, snapshotOf, eventMessage, surface } from '../surfaces.js';
 import { transcriptModel, renderItem, todoTasks, todoProgress, usageRows, profileList, unifiedRows, customLook } from '../app.js';
 
@@ -21,6 +22,8 @@ class FakeElement extends FakeNode {
   hasAttribute(name) { return this.attrs.has(name); }
   get hidden() { return this.attrs.has('hidden'); }
   set hidden(on) { if (on) this.attrs.set('hidden', ''); else this.attrs.delete('hidden'); }
+  get disabled() { return this.attrs.has('disabled'); }
+  set disabled(on) { if (on) this.attrs.set('disabled', ''); else this.attrs.delete('disabled'); }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   remove() {}
   focus() {}
@@ -30,6 +33,7 @@ class FakeElement extends FakeNode {
 }
 const all = (el) => [el, ...(el.childNodes || []).flatMap(all)];
 const byTag = (el, tag) => all(el).filter((n) => n.tagName === tag);
+const ofClass = (el, cls) => all(el).filter((n) => String(n.className || n.getAttribute?.('class') || '').split(' ').includes(cls));
 const withDom = (t) => {
   globalThis.Node = FakeNode;
   globalThis.document = { createElement: (x) => new FakeElement(x), createElementNS: (_, x) => new FakeElement(x) };
@@ -82,6 +86,40 @@ test('headings, quotes, rules and code blocks; links open only http(s) and mailt
   assert.equal(byTag(root, 'EM')[0].textContent, 'it');
   assert.equal(safeUrl('javascript:alert(1)'), null);
   assert.deepEqual(tableCells('| a | b \\| c |'), ['a', 'b | c']);
+});
+
+test('a code block copies itself only where the page can write to the clipboard', async (t) => {
+  withDom(t);
+  const code = 'const a = 1;';
+  const block = () => md('```js\n' + code + '\n```');
+  // Without the page's words, or without a clipboard, there is no button.
+  assert.equal(ofClass(block(), 'copy').length, 0);
+  setCopyLabels({ copy: 'Copy code', copied: 'Copied' });
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    assert.equal(ofClass(block(), 'copy').length, 0, 'this page cannot write to the clipboard');
+    const written = [];
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { clipboard: { writeText: async (text) => written.push(text) } },
+    });
+    const root = block();
+    // The language keeps its own header row, with the copy action at its end.
+    const head = ofClass(root, 'ch')[0];
+    assert.equal(ofClass(head, 'lang')[0].textContent, 'js');
+    const button = ofClass(head, 'copy')[0];
+    assert.equal(button.getAttribute('aria-label'), 'Copy code');
+    assert.deepEqual(byTag(button, 'USE').map((use) => use.getAttribute('href')), ['#i-copy', '#i-check']);
+    button.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(written, [code], 'it writes the block, not the label');
+    assert.equal(button.className, 'copy done');
+    assert.equal(button.getAttribute('aria-label'), 'Copied');
+  } finally {
+    setCopyLabels({ copy: '', copied: '' });
+    if (before) Object.defineProperty(globalThis, 'navigator', before);
+    else delete globalThis.navigator;
+  }
 });
 
 test('a mermaid flowchart becomes a diagram spec', () => {
@@ -258,4 +296,142 @@ test('message and tool images show as thumbnails; a tap opens one full size', (t
   assert.equal(byTag(sheet, 'IMG')[0].getAttribute('src'), 'data:image/jpeg;base64,AAAA');
 
   assert.equal(byTag(renderItem({ kind: 'user', text: 'plain' }), 'IMG').length, 0);
+});
+
+// The phone's own words, as the app hands them to a surface (`ctx.ui`).
+const words = (language) => {
+  const catalog = JSON.parse(readFileSync(new URL(`../../../core/locales/${language}.json`, import.meta.url), 'utf8'));
+  return (name, vars = {}) => Object.entries(vars).reduce((out, [k, v]) => out.replaceAll(`{${k}}`, String(v)), catalog[`phone.ui.${name}`] ?? name);
+};
+
+const reviewSnap = () => ({
+  id: 'ui-review', version: 4, kind: 'review', title: 'Rename login to sign_in', closed: false,
+  spec: {
+    summary: 'Rename login to sign_in',
+    files: [
+      { path: 'src/auth.rs', hunks: [
+        { id: 'sig', lines: [' fn main() {', '-    login();', '+    sign_in();', ' }'] },
+        { id: 'doc', lines: ['-// logs in', '+// signs in'] },
+      ] },
+      { path: 'README.md', hunks: [{ id: 'readme', lines: ['+Sign in with OAuth.'] }] },
+    ],
+  },
+});
+
+const reviewButtons = (card) => byTag(card, 'BUTTON').filter((b) => b.getAttribute('aria-pressed') !== null);
+const reviewSend = (card) => byTag(card, 'BUTTON').find((b) => !b.getAttribute('aria-pressed') && !b.getAttribute('aria-label'));
+
+test('a live review card accepts the hunks it is told to and sends them in one event', async (t) => {
+  withDom(t);
+  globalThis.structuredClone ||= (v) => JSON.parse(JSON.stringify(v));
+  const sent = [];
+  const snap = reviewSnap();
+  const card = surface(snap, { ui: words('en'), send: async (...args) => { sent.push(args); } });
+
+  assert.equal(reviewButtons(card).length, 3, 'one per identified, not-applied hunk');
+  assert.deepEqual(reviewButtons(card).map((b) => b.textContent), ['Accept', 'Accept', 'Accept'], 'nothing is accepted until the reader says so');
+  assert.deepEqual(reviewButtons(card).map((b) => b.getAttribute('aria-pressed')), ['false', 'false', 'false']);
+  assert.deepEqual(reviewButtons(card).map((b) => b.getAttribute('aria-label')), [
+    'Accept hunk 1 of src/auth.rs', 'Accept hunk 2 of src/auth.rs', 'Accept hunk 1 of README.md',
+  ]);
+  assert.equal(reviewSend(card).textContent, 'Send decisions');
+  assert.equal(reviewSend(card).disabled, true, 'there is nothing to send yet');
+
+  reviewButtons(card)[0].click();
+  reviewButtons(card)[2].click();
+  assert.deepEqual([reviewButtons(card)[0].getAttribute('aria-pressed'), reviewButtons(card)[0].textContent], ['true', 'Accepted']);
+  assert.equal(reviewSend(card).disabled, false);
+  assert.equal(sent.length, 0, 'picking a hunk sends nothing');
+
+  await reviewSend(card).click();
+  assert.equal(sent.length, 1, 'one event for the whole batch');
+  const [changes, summary, spec] = sent[0];
+  const message = eventMessage(snap, changes, summary, spec);
+  assert.deepEqual(JSON.parse(message.slice(message.indexOf(' ') + 1)), {
+    id: 'ui-review',
+    version: 4,
+    changes: [
+      { op: 'decide', hunk: 'sig', decision: 'accepted' },
+      { op: 'decide', hunk: 'readme', decision: 'accepted' },
+    ],
+    summary: ['accepted hunk 1 of src/auth.rs', 'accepted README.md'],
+    spec: {
+      summary: 'Rename login to sign_in',
+      files: [
+        { path: 'src/auth.rs', hunks: [
+          { id: 'sig', lines: [' fn main() {', '-    login();', '+    sign_in();', ' }'], decision: 'accepted' },
+          { id: 'doc', lines: ['-// logs in', '+// signs in'] },
+        ] },
+        { path: 'README.md', hunks: [{ id: 'readme', lines: ['+Sign in with OAuth.'], decision: 'accepted' }] },
+      ],
+    },
+  });
+  assert.equal('decision' in snap.spec.files[0].hunks[0], false, 'the card keeps its own spec');
+  assert.equal(reviewSend(card).textContent, 'Sent to the agent');
+  assert.ok(reviewButtons(card).every((b) => b.disabled), 'the card waits for the agent’s next version');
+});
+
+test('a review whose decisions do not reach the agent keeps them and tries again', async (t) => {
+  withDom(t);
+  globalThis.structuredClone ||= (v) => JSON.parse(JSON.stringify(v));
+  const sent = [];
+  let offline = true;
+  const card = surface(reviewSnap(), { ui: words('en'), send: async (...args) => {
+    if (offline) throw new Error('offline');
+    sent.push(args);
+  } });
+
+  reviewButtons(card)[1].click();
+  await reviewSend(card).click();
+  assert.equal(sent.length, 0);
+  assert.match(card.textContent, /Not sent: offline/);
+  assert.equal(reviewButtons(card)[1].getAttribute('aria-pressed'), 'true', 'the pick is kept');
+  assert.equal(reviewSend(card).textContent, 'Send decisions', 'a handoff that failed is not a send');
+  assert.equal(reviewSend(card).disabled, false, 'given back');
+
+  offline = false;
+  await reviewSend(card).click();
+  assert.deepEqual(sent[0][0], [{ op: 'decide', hunk: 'doc', decision: 'accepted' }]);
+  assert.deepEqual(sent[0][1], ['accepted hunk 2 of src/auth.rs']);
+  assert.equal(sent[0][2].files[0].hunks[1].decision, 'accepted');
+  assert.equal('decision' in sent[0][2].files[0].hunks[0], false, 'the hunk nobody picked is untouched');
+  assert.ok(!JSON.stringify(sent[0][2]).includes('applied'), 'handing the decisions over does not apply them');
+});
+
+test('a review is read-only when it is closed, applied, or has no agent to answer', (t) => {
+  withDom(t);
+  globalThis.structuredClone ||= (v) => JSON.parse(JSON.stringify(v));
+  const live = () => ({ ui: words('en'), send: async () => {} });
+  assert.equal(reviewButtons(surface(reviewSnap(), live())).length, 3);
+
+  const closed = surface({ ...reviewSnap(), closed: true }, live());
+  assert.equal(reviewButtons(closed).length, 0, 'a closed card takes no decisions');
+  assert.equal(reviewSend(closed), undefined);
+
+  const alone = surface(reviewSnap(), { ui: words('en') });
+  assert.equal(reviewButtons(alone).length, 0, 'nowhere to send them');
+  assert.equal(reviewSend(alone), undefined);
+
+  const applied = reviewSnap();
+  applied.spec.files[0].hunks[0].applied = true;
+  applied.spec.files[0].hunks[0].decision = 'accepted';
+  const card = surface(applied, live());
+  assert.equal(reviewButtons(card).length, 2, 'an applied hunk is final');
+  assert.match(card.textContent, /accepted/, 'its decision still reads');
+
+  const anonymous = { files: [{ path: 'x.rs', hunks: [{ lines: ['+x'] }, { id: 'h', lines: ['+y'] }] }] };
+  const unnamed = surface({ id: 'r2', version: 1, kind: 'review', title: 'Review', closed: false, spec: anonymous }, live());
+  assert.equal(reviewButtons(unnamed).length, 1, 'a hunk the agent cannot name takes no decision');
+  assert.equal(reviewButtons(unnamed)[0].getAttribute('aria-label'), 'Accept hunk 2 of x.rs');
+});
+
+test('the review’s own words come from the catalog in the page', (t) => {
+  withDom(t);
+  globalThis.structuredClone ||= (v) => JSON.parse(JSON.stringify(v));
+  const spanish = surface(reviewSnap(), { ui: words('es'), send: async () => {} });
+  assert.deepEqual(reviewButtons(spanish).map((b) => b.textContent), ['Aceptar', 'Aceptar', 'Aceptar']);
+  assert.equal(reviewButtons(spanish)[1].getAttribute('aria-label'), 'Aceptar el fragmento 2 de src/auth.rs');
+  assert.equal(reviewSend(spanish).textContent, 'Enviar decisiones');
+  const english = surface(reviewSnap(), { ui: words('en'), send: async () => {} });
+  assert.equal(reviewSend(english).textContent, 'Send decisions');
 });

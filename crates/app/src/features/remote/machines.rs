@@ -31,7 +31,8 @@
 //! are reconnecting, and once it is back they attach again and get a fresh
 //! snapshot.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher as _, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -41,7 +42,10 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::Incoming;
-use pi_rpc::remote::relay::{self as wire, MachineList, SessionInfo};
+use pi_rpc::remote::relay::{
+    self as wire, BOT_ASSIGNMENT_LIMIT, BotAssignment, BotDailyActivation, BotDefinition, BotReply,
+    BotSpec, DeviceMessage, MachineClock, MachineList, SessionInfo,
+};
 use pi_rpc::remote::{Connection, Execs, Identity, PairingLink, RemoteSession, plain};
 use serde_json::{Value, json};
 
@@ -59,6 +63,9 @@ const SHARED_FILE: &str = "machines-shared.json";
 
 /// How long a machine waits before it is tried again.
 const RETRY: Duration = Duration::from_secs(5);
+
+/// How long reconnect waits for a fresh session list before using the last one.
+const REATTACH_LIST_WAIT: Duration = Duration::from_secs(3);
 
 const BAD_LINK: &str = "That isn't a pairing link. Copy the whole link the other machine \
                         shows, starting with gentle-shell://pair.";
@@ -90,14 +97,26 @@ pub struct Machine {
     /// Its sessions as it last listed them. They stay while it is
     /// unreachable, as last seen then.
     pub sessions: Vec<SessionInfo>,
-    /// The ids of the sessions a tab closed that its server keeps running
-    /// hidden for a while, so reopening the tab follows them again: listed
-    /// `closed`, never shown.
-    closed: Vec<String>,
+    /// Session ids hidden during the close-with-undo window, with their
+    /// last listed hibernation flag. They never appear in the visible list.
+    closed: Vec<(String, bool)>,
     /// Its server said in its `hello` that a `close` with `undo` keeps the
     /// agent running that long; one that didn't stops it at once.
     close_undo: bool,
     terminal_sessions: bool,
+    /// Present only on a connection whose hello offers this owner setting.
+    pub(crate) idle_timeout: Option<IdleTimeout>,
+    pub(crate) bots: BotInventory,
+    assignments_supported: bool,
+    assignments: HashMap<String, AssignmentInbox>,
+    runs_supported: bool,
+    assignment_runs: HashMap<String, HashMap<String, AssignmentRun>>,
+    activations_supported: bool,
+    delete_supported: bool,
+    daily: HashMap<String, BotDaily>,
+    /// Counts the session lists it sent, so a view can tell its sessions
+    /// changed since it last read what bots do.
+    sessions_listed: u64,
     /// Live shells reported by the relay since the machine attached.
     pub(crate) terminals: Option<Vec<TerminalInfo>>,
     /// Why its terminals couldn't be listed the last time, until a listing works.
@@ -142,7 +161,7 @@ pub struct Machine {
     pub open_error: Option<String>,
     connection: Option<Arc<Connection>>,
     /// The tabs following its sessions.
-    followers: Vec<Weak<RemoteSession>>,
+    followers: Vec<Follower>,
     /// Connects, reads and reconnects; dropping it closes the connection.
     _follow: Task<()>,
 }
@@ -307,7 +326,273 @@ impl Machines {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct BotInventory {
+    pub(crate) supported: bool,
+    pub(crate) listed: Option<Vec<BotDefinition>>,
+    pub(crate) list_failed: bool,
+    listing: Option<String>,
+    /// The request and the bot of a deletion waiting for its answer.
+    deleting: Option<(String, String)>,
+    /// Why the server refused the last deletion, until it is shown.
+    pub(crate) delete_refused: Option<String>,
+    creating: Option<(
+        String,
+        async_channel::Sender<Result<String, BotCreateError>>,
+    )>,
+}
+
+pub(crate) struct AssignmentInbox {
+    pub(crate) history: AssignmentHistory,
+    pub(crate) records: Vec<BotAssignment>,
+    pub(crate) attempt: Option<AssignmentAttempt>,
+    pub(crate) rejected: Option<String>,
+}
+
+impl Default for AssignmentInbox {
+    fn default() -> Self {
+        Self {
+            history: AssignmentHistory::Unread,
+            records: Vec::new(),
+            attempt: None,
+            rejected: None,
+        }
+    }
+}
+
+impl AssignmentInbox {
+    fn reset_connection(&mut self) {
+        self.history = AssignmentHistory::Unread;
+        self.records.clear();
+        if let Some(attempt) = &mut self.attempt {
+            attempt.request = None;
+        }
+    }
+
+    fn expire(&mut self, id: &str) -> bool {
+        if matches!(&self.history, AssignmentHistory::Loading(request) if request == id) {
+            self.history = AssignmentHistory::Failed;
+        } else if let Some(attempt) = &mut self.attempt
+            && attempt.request.as_deref() == Some(id)
+        {
+            attempt.request = None;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn refused(&mut self) {
+        let Some(attempt) = &mut self.attempt else {
+            return;
+        };
+        if attempt.retry {
+            // A refusal of the retry can't disprove an earlier save.
+            attempt.request = None;
+        } else {
+            self.rejected = self.attempt.take().map(|attempt| attempt.text);
+        }
+    }
+
+    fn listed(&mut self, records: Vec<BotAssignment>) {
+        if self
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| records.iter().any(|record| attempt.matches(record)))
+        {
+            self.attempt = None;
+        }
+        self.records = records;
+        self.history = AssignmentHistory::Ready;
+    }
+}
+
+#[derive(Default)]
+pub(crate) enum AssignmentHistory {
+    #[default]
+    Unread,
+    Loading(String),
+    Ready,
+    Failed,
+}
+
+pub(crate) struct AssignmentAttempt {
+    submission_id: String,
+    pub(crate) text: String,
+    request: Option<String>,
+    retry: bool,
+}
+
+impl AssignmentAttempt {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.request.is_some()
+    }
+
+    /// The id the server keeps the submission under: the assignment it
+    /// queues carries it.
+    pub(crate) fn submission_id(&self) -> &str {
+        &self.submission_id
+    }
+
+    fn matches(&self, assignment: &BotAssignment) -> bool {
+        self.submission_id == assignment.submission_id && self.text == assignment.text
+    }
+}
+
+pub(crate) enum AssignmentRun {
+    Pending(String),
+    Confirmed(AssignmentRunStatus),
+    Unconfirmed(Option<String>),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AssignmentRunStatus {
+    pub(crate) state: AssignmentDelivery,
+    session_id: Option<String>,
+    pub(crate) session_available: bool,
+    pub(crate) reason: Option<String>,
+    pub(crate) unavailable_reason: Option<String>,
+}
+
+impl AssignmentRunStatus {
+    /// Whether a start may launch it: still queued, or its start failed
+    /// before a session was reserved (the server then tries again).
+    pub(crate) fn startable(&self) -> bool {
+        match self.state {
+            AssignmentDelivery::Queued => true,
+            AssignmentDelivery::NotDelivered => self.session_id.is_none(),
+            AssignmentDelivery::Delivered | AssignmentDelivery::Unconfirmed => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AssignmentDelivery {
+    Queued,
+    NotDelivered,
+    Unconfirmed,
+    Delivered,
+}
+
+/// A bot's daily rule as its server last confirmed it, and the one request
+/// (read or change) waiting for an answer.
+#[derive(Default)]
+pub(crate) struct BotDaily {
+    /// `Some(None)`: the server has no rule for the bot.
+    pub(crate) rule: Option<Option<BotDailyActivation>>,
+    request: Option<String>,
+    pub(crate) refused: Option<String>,
+    /// The machine's clock as its last read reported it; `None` from a
+    /// server that takes no time or days.
+    pub(crate) clock: Option<MachineClock>,
+}
+
+impl BotDaily {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.request.is_some()
+    }
+}
+
+pub(crate) enum BotCreateError {
+    Unavailable,
+    Busy,
+    NotSent,
+    Rejected(String),
+    Unconfirmed,
+}
+
 impl Machine {
+    pub(crate) fn bots_online(&self) -> bool {
+        self.bots.supported && self.state == State::Connected && self.connection.is_some()
+    }
+
+    pub(crate) fn assignments_online(&self) -> bool {
+        self.bots_online() && self.assignments_supported
+    }
+
+    pub(crate) fn assignments(&self, bot: &str) -> Option<&AssignmentInbox> {
+        self.assignments.get(bot)
+    }
+
+    /// How many session lists it sent since this app started.
+    pub(crate) fn sessions_listed(&self) -> u64 {
+        self.sessions_listed
+    }
+
+    pub(crate) fn assignment_runs_online(&self) -> bool {
+        self.assignments_online() && self.runs_supported
+    }
+
+    pub(crate) fn assignment_run(&self, bot: &str, assignment: &str) -> Option<&AssignmentRun> {
+        self.assignment_runs.get(bot)?.get(assignment)
+    }
+
+    pub(crate) fn assignment_session(&self, bot: &str, assignment: &str) -> Option<SessionRef> {
+        if !self.assignment_runs_online() {
+            return None;
+        }
+        let AssignmentRun::Confirmed(status) = self.assignment_run(bot, assignment)? else {
+            return None;
+        };
+        let session = status
+            .session_id
+            .as_ref()
+            .filter(|_| status.session_available)?;
+        let title = self
+            .sessions
+            .iter()
+            .find(|row| row.id == *session)
+            .map(|row| &row.title)
+            .or_else(|| {
+                self.bots
+                    .listed
+                    .as_ref()?
+                    .iter()
+                    .find(|row| row.id == bot)
+                    .map(|row| &row.spec.name)
+            });
+        Some(SessionRef {
+            machine: self.saved.fingerprint.clone(),
+            machine_name: self.saved.name.clone(),
+            session: session.clone(),
+            title: title.unwrap_or(session).clone(),
+        })
+    }
+
+    /// What the live session of an assignment's run does now, as this
+    /// machine's sessions list says.
+    pub(crate) fn assignment_activity(
+        &self,
+        bot: &str,
+        assignment: &str,
+    ) -> Option<wire::Activity> {
+        let session = self.assignment_session(bot, assignment)?.session;
+        self.sessions.iter().find(|row| row.id == session)?.activity
+    }
+
+    pub(crate) fn daily_online(&self) -> bool {
+        self.bots_online() && self.activations_supported
+    }
+
+    /// Whether its server can delete a bot: the owner's connection says so.
+    pub(crate) fn delete_online(&self) -> bool {
+        self.bots_online() && self.delete_supported
+    }
+
+    pub(crate) fn bot_daily(&self, bot: &str) -> Option<&BotDaily> {
+        self.daily.get(bot)
+    }
+
+    fn reset_assignment_connection(&mut self) {
+        self.assignment_runs.clear();
+        self.daily.clear();
+        for state in self.assignments.values_mut() {
+            state.reset_connection();
+        }
+    }
+
     pub(crate) fn supports_terminals(&self) -> bool {
         self.state == State::Connected && self.terminal_sessions
     }
@@ -333,6 +618,7 @@ impl Machine {
             info.since,
             info.error.as_deref(),
             info.restored,
+            info.hibernated,
             self.last_seen,
             crate::features::usage::now_ms().max(0) as u64,
             crate::features::usage::local_offset_secs(),
@@ -368,9 +654,10 @@ impl Machine {
                     Ok((connection, hello)) => {
                         let connection = Arc::new(connection);
                         let incoming = connection.incoming();
+                        let source = Arc::downgrade(&connection);
                         let execs =
                             cx.update(|cx| attached(&target.fingerprint, connection, &hello, cx));
-                        serve(&target.fingerprint, incoming, &execs, cx).await
+                        serve(&target.fingerprint, &source, incoming, &execs, cx).await
                     }
                     Err(error) => failure(&error, &target, false),
                 };
@@ -386,6 +673,16 @@ impl Machine {
             closed: Vec::new(),
             close_undo: false,
             terminal_sessions: false,
+            idle_timeout: None,
+            bots: BotInventory::default(),
+            assignments_supported: false,
+            assignments: HashMap::new(),
+            runs_supported: false,
+            assignment_runs: HashMap::new(),
+            activations_supported: false,
+            delete_supported: false,
+            daily: HashMap::new(),
+            sessions_listed: 0,
             terminals: None,
             terminals_error: None,
             terminal_refresh: 0,
@@ -414,16 +711,69 @@ impl Machine {
             .into_iter()
             .partition::<Vec<_>, _>(|session| session.closed);
         self.sessions = shown;
-        self.closed = closed.into_iter().map(|session| session.id).collect();
+        self.closed = closed
+            .into_iter()
+            .map(|session| (session.id, session.hibernated))
+            .collect();
+        if !self.listed {
+            self.reattach_waiting();
+        }
         self.listed = true;
+        self.sessions_listed += 1;
+    }
+
+    /// Reattach only followers waiting for the list. A sleeping session
+    /// must stay deferred even when attaching would undo a pending close.
+    fn reattach_waiting(&mut self) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        for follower in &mut self.followers {
+            if follower.attachment != Attachment::AwaitingList {
+                continue;
+            }
+            let Some(session) = follower.session.upgrade().filter(|s| s.following()) else {
+                continue;
+            };
+            if listed_asleep(&self.sessions, &self.closed, session.session()) {
+                follower.attachment = Attachment::Deferred;
+            } else {
+                session.attach(connection.clone());
+                follower.attachment = Attachment::Sent;
+            }
+        }
     }
 
     /// The tabs following its sessions, while they do.
     fn followers(&mut self) -> Vec<Arc<RemoteSession>> {
         self.followers
-            .retain(|follower| follower.upgrade().is_some_and(|f| f.following()));
-        self.followers.iter().filter_map(Weak::upgrade).collect()
+            .retain(|follower| follower.session.upgrade().is_some_and(|f| f.following()));
+        self.followers
+            .iter()
+            .filter_map(|follower| follower.session.upgrade())
+            .collect()
     }
+}
+
+/// Whether this session's server last listed it asleep.
+fn listed_asleep(sessions: &[SessionInfo], closed: &[(String, bool)], session: &str) -> bool {
+    sessions
+        .iter()
+        .any(|listed| listed.id == session && listed.hibernated)
+        || closed.iter().any(|(id, asleep)| id == session && *asleep)
+}
+
+struct Follower {
+    session: Weak<RemoteSession>,
+    attachment: Attachment,
+}
+
+#[derive(PartialEq, Eq)]
+enum Attachment {
+    Sent,
+    AwaitingList,
+    /// Don't attach until shown, even if another client wakes the session first.
+    Deferred,
 }
 
 /// The machine whose key is `fingerprint`.
@@ -444,6 +794,707 @@ fn machine<'a>(fingerprint: &str, cx: &'a mut App) -> Option<&'a mut Machine> {
 /// are this computer's, not its server's.
 fn terminal_capability(saved: &Saved, hello: &Value) -> bool {
     !saved.is_this_machine() && plain::supports_terminal_sessions(hello)
+}
+
+/// This connection's last confirmed timeout and any request still waiting for a reply.
+#[derive(Default)]
+pub(crate) struct IdleTimeout {
+    pub seconds: Option<u64>,
+    pub error: Option<String>,
+    pending: Option<String>,
+}
+
+impl IdleTimeout {
+    pub(crate) fn reading_or_saving(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+fn request_idle_timeout(fingerprint: &str, seconds: Option<u64>, cx: &mut App) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    const REPLY_WAIT: Duration = Duration::from_secs(10);
+
+    let Some(machine) = machine(fingerprint, cx) else {
+        return;
+    };
+    let (Some(setting), Some(connection)) = (&mut machine.idle_timeout, &machine.connection) else {
+        return;
+    };
+    // The cached value may have changed on the server through another owner connection.
+    if setting.pending.is_some() {
+        return;
+    }
+    let id = format!("idle-timeout-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    setting.error = None;
+    if let Err(error) = connection.send(&wire::idle_timeout(&id, seconds)) {
+        setting.error = Some(format!("{error:#}"));
+        return;
+    }
+    setting.pending = Some(id.clone());
+
+    let fingerprint = fingerprint.to_owned();
+    let deadline = cx.background_executor().timer(REPLY_WAIT);
+    cx.spawn(async move |cx| {
+        deadline.await;
+        cx.update(|cx| {
+            let error = language::text(cx, "settings.remote.idle_timeout.no_reply");
+            let Some(setting) = self::machine(&fingerprint, cx)
+                .and_then(|machine| machine.idle_timeout.as_mut())
+                .filter(|setting| setting.pending.as_deref() == Some(id.as_str()))
+            else {
+                return;
+            };
+            // Only the matching request expires. The value is already the
+            // last confirmed one, and clearing the id also ignores late replies.
+            setting.pending = None;
+            setting.error = Some(error);
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+pub(crate) fn refresh_idle_timeouts(cx: &mut App) {
+    if let Some(remote) = cx.try_global::<Remote>() {
+        let owners: Vec<_> = remote
+            .machines
+            .list
+            .iter()
+            .filter(|machine| machine.idle_timeout.is_some())
+            .map(|machine| machine.saved.fingerprint.clone())
+            .collect();
+        for fingerprint in owners {
+            request_idle_timeout(&fingerprint, None, cx);
+        }
+    }
+}
+
+pub(crate) fn set_idle_timeout(fingerprint: &str, seconds: u64, cx: &mut App) {
+    request_idle_timeout(fingerprint, Some(seconds), cx);
+    cx.refresh_windows();
+}
+
+fn receive_idle_timeout(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+    let unavailable = language::text(cx, "settings.remote.idle_timeout.unavailable");
+    let Some(setting) = machine(fingerprint, cx).and_then(|machine| machine.idle_timeout.as_mut())
+    else {
+        return false;
+    };
+    if setting.pending.is_none() || setting.pending.as_deref() != message["id"].as_str() {
+        return false;
+    }
+    setting.pending = None;
+    match (message["type"].as_str(), message["seconds"].as_u64()) {
+        (Some("idle_timeout"), Some(seconds)) => setting.seconds = Some(seconds),
+        _ => {
+            setting.error = Some(
+                message["message"]
+                    .as_str()
+                    .map_or(unavailable, str::to_string),
+            );
+        }
+    }
+    cx.refresh_windows();
+    true
+}
+
+/// Bot request ids are independent of session requests and never reused
+/// across machines or connections in this app process.
+fn bot_request_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("bot-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+pub(crate) fn refresh_bots(fingerprint: &str, cx: &mut App) {
+    let Some(machine) = machine(fingerprint, cx) else {
+        return;
+    };
+    if !machine.bots_online() || machine.bots.listing.is_some() {
+        return;
+    }
+    let id = bot_request_id();
+    let sent = machine
+        .connection
+        .as_ref()
+        .unwrap()
+        .send(&wire::bot_list(&id))
+        .is_ok();
+    machine.bots.list_failed = !sent;
+    machine.bots.listing = sent.then_some(id);
+    cx.refresh_windows();
+}
+
+pub(crate) fn create_bot(
+    fingerprint: &str,
+    spec: &BotSpec,
+    cx: &mut App,
+) -> Result<async_channel::Receiver<Result<String, BotCreateError>>, BotCreateError> {
+    use BotCreateError::*;
+    let machine = machine(fingerprint, cx).ok_or(Unavailable)?;
+    if !machine.bots_online() || machine.bots.listed.is_none() {
+        return Err(Unavailable);
+    }
+    if machine.bots.creating.is_some() {
+        return Err(Busy);
+    }
+    let id = bot_request_id();
+    let (answer, replies) = async_channel::bounded(1);
+    machine
+        .connection
+        .as_ref()
+        .unwrap()
+        .send(&wire::bot_create(&id, spec))
+        .map_err(|_| NotSent)?;
+    machine.bots.creating = Some((id, answer));
+    Ok(replies)
+}
+
+/// Ask the server to delete `bot`, which the owner confirmed. Its answer
+/// drops the bot from the list; a refusal is kept for [`take_bot_delete_refusal`].
+pub(crate) fn request_bot_delete(
+    fingerprint: &str,
+    bot: &str,
+    cx: &mut App,
+) -> Result<(), &'static str> {
+    let machine = machine(fingerprint, cx)
+        .filter(|m| {
+            m.delete_online()
+                && m.bots
+                    .listed
+                    .as_ref()
+                    .is_some_and(|bots| bots.iter().any(|b| b.id == bot))
+        })
+        .ok_or("bots.delete.failed")?;
+    if machine.bots.deleting.is_some() {
+        return Err("bots.delete.in_progress");
+    }
+    let id = bot_request_id();
+    let request = json!({"type": "bot_delete", "id": id, "botId": bot});
+    DeviceMessage::parse(&request).map_err(|_| "bots.delete.failed")?;
+    machine
+        .connection
+        .as_ref()
+        .unwrap()
+        .send(&request)
+        .map_err(|_| "bots.not_sent")?;
+    machine.bots.deleting = Some((id, bot.to_owned()));
+    Ok(())
+}
+
+/// Keep `why` (a catalog key) as the reason a deletion did not go out, so the
+/// sidebar shows it as it shows a server's refusal.
+pub(crate) fn refuse_bot_delete(fingerprint: &str, why: &'static str, cx: &mut App) {
+    let why = language::text(cx, why);
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.bots.delete_refused = Some(why);
+    }
+    cx.refresh_windows();
+}
+
+/// The reason a server refused a deletion, once.
+pub(crate) fn take_bot_delete_refusal(cx: &mut App) -> Option<String> {
+    if !cx.has_global::<Remote>() {
+        return None;
+    }
+    (cx.global_mut::<Remote>().machines.list.iter_mut()).find_map(|m| m.bots.delete_refused.take())
+}
+
+fn receive_bot_deleted(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+    let Some(machine) = machine(fingerprint, cx) else {
+        return false;
+    };
+    let Some((request, bot)) = machine.bots.deleting.clone() else {
+        return false;
+    };
+    if message["id"].as_str() != Some(request.as_str()) {
+        return false;
+    }
+    let deleted =
+        message["type"] == "bot_deleted" && message["botId"].as_str() == Some(bot.as_str());
+    if deleted {
+        if let Some(list) = machine.bots.listed.as_mut() {
+            list.retain(|b| b.id != bot);
+        }
+        machine.assignments.remove(&bot);
+        machine.assignment_runs.remove(&bot);
+        machine.daily.remove(&bot);
+        // The list as the server has it now, in case another client changed it.
+        machine.bots.listing = None;
+        refresh_bots(fingerprint, cx);
+    } else {
+        // An error without a reason, or the answer for another bot, ends this
+        // deletion as unconfirmed: waiting for a better answer would block it for good.
+        let why = match message["message"].as_str() {
+            Some(why) if message["type"] == "error" => why.to_owned(),
+            _ => language::text(cx, "bots.delete.unconfirmed"),
+        };
+        if let Some(machine) = self::machine(fingerprint, cx) {
+            machine.bots.delete_refused = Some(why);
+        }
+    }
+    if let Some(machine) = self::machine(fingerprint, cx) {
+        machine.bots.deleting = None;
+    }
+    cx.refresh_windows();
+    true
+}
+
+fn receive_bot_reply(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+    let Some(machine) = machine(fingerprint, cx) else {
+        return false;
+    };
+    let bots = &mut machine.bots;
+    if let Some(reply) = bots
+        .listing
+        .as_deref()
+        .and_then(|id| wire::parse_bot_reply(message, id))
+    {
+        match reply {
+            Ok(BotReply::List(list)) => bots.listed = Some(list),
+            Ok(BotReply::Created(_)) => return false,
+            Err(_) => bots.list_failed = true,
+        }
+        bots.listing = None;
+    } else if let Some(reply) = bots
+        .creating
+        .as_ref()
+        .and_then(|(id, _)| wire::parse_bot_reply(message, id))
+    {
+        if matches!(reply, Ok(BotReply::List(_))) {
+            return false;
+        }
+        let (_, answer) = bots.creating.take().unwrap();
+        let outcome = match reply {
+            Ok(BotReply::Created(bot)) => {
+                let id = bot.id.clone();
+                let list = bots.listed.get_or_insert_with(Vec::new);
+                if let Some(existing) = list.iter_mut().find(|existing| existing.id == id) {
+                    *existing = bot;
+                } else {
+                    list.push(bot);
+                }
+                // A response to an earlier inventory read cannot replace the
+                // result of the create. Ask for the authoritative list again.
+                bots.listing = None;
+                refresh_bots(fingerprint, cx);
+                Ok(id)
+            }
+            Err(why) if message["type"] == "error" && message["message"].is_string() => {
+                Err(BotCreateError::Rejected(why))
+            }
+            _ => Err(BotCreateError::Unconfirmed),
+        };
+        let _ = answer.try_send(outcome);
+    } else {
+        return false;
+    }
+    cx.refresh_windows();
+    true
+}
+
+fn assignment_machine<'a>(
+    fingerprint: &str,
+    bot: &str,
+    cx: &'a mut App,
+) -> Option<&'a mut Machine> {
+    machine(fingerprint, cx).filter(|m| {
+        m.assignments_online()
+            && m.bots
+                .listed
+                .as_ref()
+                .is_some_and(|bots| bots.iter().any(|b| b.id == bot))
+    })
+}
+
+pub(crate) fn refresh_assignments(fingerprint: &str, bot: &str, cx: &mut App) {
+    let Some(machine) = assignment_machine(fingerprint, bot, cx) else {
+        return;
+    };
+    let state = machine.assignments.entry(bot.to_owned()).or_default();
+    if let Some(id) = read_intake(machine.connection.as_ref().unwrap(), state, bot) {
+        assignment_deadline(fingerprint, bot, id, cx);
+    }
+    cx.refresh_windows();
+}
+
+pub(crate) fn request_assignment_run(
+    fingerprint: &str,
+    bot: &str,
+    assignment: &str,
+    start: bool,
+    cx: &mut App,
+) {
+    let Some(machine) = assignment_machine(fingerprint, bot, cx).filter(|m| {
+        m.assignment_runs_online()
+            && m.assignments(bot)
+                .is_some_and(|inbox| inbox.records.iter().any(|row| row.id == assignment))
+    }) else {
+        return;
+    };
+    let runs = machine.assignment_runs.entry(bot.to_owned()).or_default();
+    // Only an authoritative status that may launch enables Start. An explicit
+    // status read may supersede a missing acknowledgement, never resend Start.
+    if start
+        && !matches!(runs.get(assignment), Some(AssignmentRun::Confirmed(status)) if status.startable())
+    {
+        return;
+    }
+    let kind = if start {
+        "bot_assignment_start"
+    } else {
+        "bot_assignment_status"
+    };
+    let id = bot_request_id();
+    let sent = machine
+        .connection
+        .as_ref()
+        .unwrap()
+        .send(&json!({
+            "type": kind, "id": id, "botId": bot, "assignmentId": assignment,
+        }))
+        .is_ok();
+    runs.insert(
+        assignment.to_owned(),
+        if sent {
+            AssignmentRun::Pending(id)
+        } else {
+            AssignmentRun::Unconfirmed(None)
+        },
+    );
+    cx.refresh_windows();
+}
+
+fn receive_assignment_run(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+    let Some(id) = message["id"].as_str() else {
+        return false;
+    };
+    let Some(machine) = machine(fingerprint, cx).filter(|m| m.assignment_runs_online()) else {
+        return false;
+    };
+    for (bot, runs) in &mut machine.assignment_runs {
+        for (assignment, run) in runs {
+            if !matches!(run, AssignmentRun::Pending(request) if request == id) {
+                continue;
+            }
+            *run = match message["type"].as_str() {
+                Some("error") if message["message"].is_string() => {
+                    AssignmentRun::Unconfirmed(message["message"].as_str().map(str::to_owned))
+                }
+                Some("bot_assignment_run")
+                    if message["botId"].as_str() == Some(bot)
+                        && message["assignmentId"].as_str() == Some(assignment) =>
+                {
+                    let Some(status) = run_status(message) else {
+                        return false;
+                    };
+                    AssignmentRun::Confirmed(status)
+                }
+                _ => return false,
+            };
+            cx.refresh_windows();
+            return true;
+        }
+    }
+    false
+}
+
+/// A run as its server reports it, in a run answer or a list's summary;
+/// `None` when it is malformed.
+fn run_status(value: &Value) -> Option<AssignmentRunStatus> {
+    let status = serde_json::from_value::<AssignmentRunStatus>(value.clone()).ok()?;
+    let malformed = status
+        .session_id
+        .as_deref()
+        .is_some_and(|id| !wire::saved_id(id))
+        || (status.session_available && status.session_id.is_none())
+        || match status.state {
+            AssignmentDelivery::Queued => status.session_id.is_some(),
+            AssignmentDelivery::Delivered | AssignmentDelivery::Unconfirmed => {
+                status.session_id.is_none()
+            }
+            AssignmentDelivery::NotDelivered => false,
+        };
+    (!malformed).then_some(status)
+}
+
+/// Read the bot's daily rule (`set` is `None`), or change it: `Some(None)`
+/// turns it off. The rule sent takes the work key read, or `daily` for a new
+/// one, whatever `set` names: changing the text, time or days keeps the key,
+/// so the server keeps that rule's schedule where it can.
+pub(crate) fn request_bot_daily(
+    fingerprint: &str,
+    bot: &str,
+    set: Option<Option<BotDailyActivation>>,
+    cx: &mut App,
+) -> Result<(), &'static str> {
+    let machine = machine(fingerprint, cx)
+        .filter(|m| {
+            m.daily_online()
+                && m.bots
+                    .listed
+                    .as_ref()
+                    .is_some_and(|bots| bots.iter().any(|b| b.id == bot))
+        })
+        .ok_or("bots.daily.unavailable")?;
+    let state = machine.daily.entry(bot.to_owned()).or_default();
+    if state.is_pending() {
+        return Ok(());
+    }
+    let id = bot_request_id();
+    let request = match set {
+        None => json!({"type": "bot_activation_daily_get", "id": id, "botId": bot}),
+        Some(daily) => {
+            let key = state.rule.as_ref().and_then(Option::as_ref);
+            let daily = daily.map(|daily| BotDailyActivation {
+                work_key: key.map_or("daily", |rule| rule.work_key.as_str()).into(),
+                ..daily
+            });
+            json!({"type": "bot_activation_daily_set", "id": id, "botId": bot, "daily": daily})
+        }
+    };
+    DeviceMessage::parse(&request).map_err(|_| "bots.assignments.invalid")?;
+    machine
+        .connection
+        .as_ref()
+        .unwrap()
+        .send(&request)
+        .map_err(|_| "bots.not_sent")?;
+    state.request = Some(id);
+    state.refused = None;
+    cx.refresh_windows();
+    Ok(())
+}
+
+fn receive_bot_daily(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+    let Some(id) = message["id"].as_str() else {
+        return false;
+    };
+    let Some(machine) = machine(fingerprint, cx).filter(|m| m.daily_online()) else {
+        return false;
+    };
+    let Some((bot, state)) = machine
+        .daily
+        .iter_mut()
+        .find(|(_, state)| state.request.as_deref() == Some(id))
+    else {
+        return false;
+    };
+    if message["type"] == "error"
+        && let Some(why) = message["message"].as_str()
+    {
+        state.refused = Some(why.to_owned());
+    } else if message["type"] == "bot_activation_daily"
+        && message["botId"].as_str() == Some(bot.as_str())
+    {
+        let daily = &message["daily"];
+        state.rule = Some(if daily.is_null() {
+            None
+        } else {
+            let Ok(rule) = BotDailyActivation::parse(daily) else {
+                return false;
+            };
+            Some(rule)
+        });
+        if let Some(clock) = MachineClock::parse(&message["clock"]) {
+            state.clock = Some(clock);
+        }
+    } else {
+        return false;
+    }
+    state.request = None;
+    cx.refresh_windows();
+    true
+}
+
+fn read_intake(connection: &Connection, state: &mut AssignmentInbox, bot: &str) -> Option<String> {
+    if matches!(state.history, AssignmentHistory::Loading(_)) {
+        return None;
+    }
+    let id = bot_request_id();
+    let request = json!({"type": "bot_assignment_list", "id": id, "botId": bot});
+    if connection.send(&request).is_err() {
+        state.history = AssignmentHistory::Failed;
+        return None;
+    }
+    state.history = AssignmentHistory::Loading(id.clone());
+    Some(id)
+}
+
+/// `text` is supplied only for new work. Retrying an uncertain submission
+/// uses the exact text and submission id already associated with that bot.
+/// The submission id the assignment will carry once queued.
+pub(crate) fn submit_assignment(
+    fingerprint: &str,
+    bot: &str,
+    text: Option<&str>,
+    cx: &mut App,
+) -> Result<String, &'static str> {
+    let machine = assignment_machine(fingerprint, bot, cx).ok_or("bots.assignments.unavailable")?;
+    let state = machine.assignments.entry(bot.to_owned()).or_default();
+    let id = write_intake(machine.connection.as_ref().unwrap(), state, bot, text)?;
+    let submission = state
+        .attempt
+        .as_ref()
+        .map(|attempt| attempt.submission_id.clone())
+        .unwrap_or_default();
+    assignment_deadline(fingerprint, bot, id, cx);
+    cx.refresh_windows();
+    Ok(submission)
+}
+
+fn write_intake(
+    connection: &Connection,
+    state: &mut AssignmentInbox,
+    bot: &str,
+    text: Option<&str>,
+) -> Result<String, &'static str> {
+    let id = bot_request_id();
+    let (submission_id, text) = match (text, &state.attempt) {
+        (Some(text), None) => {
+            // Durable ids must not reset with the wire request counter (or
+            // collide with another desktop's counter).
+            let nonce = RandomState::new().hash_one(&id);
+            (format!("desktop-{nonce:016x}-{id}"), text)
+        }
+        (None, Some(attempt)) if attempt.request.is_none() => {
+            (attempt.submission_id.clone(), attempt.text.as_str())
+        }
+        _ => return Err("bots.assignments.unconfirmed"),
+    };
+    let request = json!({"type": "bot_assignment_submit", "id": id, "botId": bot,
+        "submissionId": submission_id, "text": text});
+    DeviceMessage::parse(&request).map_err(|_| "bots.assignments.invalid")?;
+    connection.send(&request).map_err(|_| "bots.not_sent")?;
+    state.attempt = Some(AssignmentAttempt {
+        submission_id,
+        text: text.to_owned(),
+        request: Some(id.clone()),
+        retry: state.attempt.is_some(),
+    });
+    state.rejected = None;
+    Ok(id)
+}
+
+pub(crate) fn start_new_assignment(fingerprint: &str, bot: &str, cx: &mut App) {
+    if let Some(state) = machine(fingerprint, cx).and_then(|m| m.assignments.get_mut(bot))
+        && state
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.request.is_none())
+    {
+        state.attempt = None;
+        cx.refresh_windows();
+    }
+}
+
+fn assignment_deadline(fingerprint: &str, bot: &str, id: String, cx: &mut App) {
+    let (fingerprint, bot) = (fingerprint.to_owned(), bot.to_owned());
+    let deadline = cx.background_executor().timer(Duration::from_secs(10));
+    cx.spawn(async move |cx| {
+        deadline.await;
+        cx.update(|cx| {
+            let Some(machine) = machine(&fingerprint, cx) else {
+                return;
+            };
+            let expired = machine
+                .assignments
+                .get_mut(&bot)
+                .is_some_and(|state| state.expire(&id));
+            if expired {
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+}
+
+fn receive_assignment_reply(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+    let Some(id) = message["id"].as_str() else {
+        return false;
+    };
+    let Some(machine) = machine(fingerprint, cx).filter(|m| m.assignments_online()) else {
+        return false;
+    };
+    let kind = message["type"].as_str().unwrap_or_default();
+    let refused = kind == "error" && message["message"].is_string();
+    for (bot, state) in &mut machine.assignments {
+        if matches!(&state.history, AssignmentHistory::Loading(request) if request == id) {
+            if refused {
+                state.history = AssignmentHistory::Failed;
+            } else if kind == "bot_assignments" && message["botId"].as_str() == Some(bot) {
+                let Some(records) = assignment_records(&message["assignments"], bot) else {
+                    return false;
+                };
+                state.listed(records);
+                // Each row's run, as a status read would give it, except for
+                // one still waiting for its own start or status answer.
+                if let Some(summaries) = message["runs"].as_object() {
+                    let runs = machine.assignment_runs.entry(bot.clone()).or_default();
+                    for record in &state.records {
+                        if let Some(status) = summaries.get(&record.id).and_then(run_status)
+                            && !matches!(runs.get(&record.id), Some(AssignmentRun::Pending(_)))
+                        {
+                            runs.insert(record.id.clone(), AssignmentRun::Confirmed(status));
+                        }
+                    }
+                }
+            } else {
+                return false;
+            }
+        } else if let Some(attempt) = &mut state.attempt
+            && attempt.request.as_deref() == Some(id)
+        {
+            if refused {
+                state.refused();
+            } else if kind == "bot_assignment_submitted" {
+                let Ok(record) =
+                    serde_json::from_value::<BotAssignment>(message["assignment"].clone())
+                else {
+                    return false;
+                };
+                if !record.valid_for(bot) || !attempt.matches(&record) {
+                    return false;
+                }
+                if let Some(previous) = state.records.iter_mut().find(|r| r.id == record.id) {
+                    *previous = record;
+                } else {
+                    state.records.push(record);
+                }
+                state.attempt = None;
+                // An older read cannot overwrite this acknowledgement. Read
+                // the server's ordered history, including other clients' work.
+                state.history = AssignmentHistory::Unread;
+                let bot = bot.clone();
+                refresh_assignments(fingerprint, &bot, cx);
+                return true;
+            } else {
+                return false;
+            }
+        } else {
+            continue;
+        }
+        cx.refresh_windows();
+        return true;
+    }
+    false
+}
+
+fn assignment_records(value: &Value, bot: &str) -> Option<Vec<BotAssignment>> {
+    if value.as_array()?.len() > BOT_ASSIGNMENT_LIMIT {
+        return None;
+    }
+    let records: Vec<BotAssignment> = serde_json::from_value(value.clone()).ok()?;
+    let (mut ids, mut submissions) = (HashSet::new(), HashSet::new());
+    records
+        .iter()
+        .all(|record| {
+            record.valid_for(bot)
+                && ids.insert(&record.id)
+                && submissions.insert(&record.submission_id)
+        })
+        .then_some(records)
 }
 
 /// Where a terminal of the machine whose key is `fingerprint` is opened:
@@ -794,6 +1845,7 @@ fn set_state(fingerprint: &str, state: State, cx: &mut App) {
 /// they reconnect. What the machine shows next: refused, or connecting.
 async fn serve(
     fingerprint: &str,
+    source: &Weak<Connection>,
     incoming: async_channel::Receiver<Value>,
     execs: &Execs,
     cx: &mut AsyncApp,
@@ -809,18 +1861,63 @@ async fn serve(
             let reason = message["reason"].as_str().unwrap_or("no reason");
             refused = Some(refused_by_host(reason));
         } else {
-            cx.update(|cx| route(fingerprint, &message, cx));
+            cx.update(|cx| {
+                let kind = message["type"].as_str();
+                let assignment =
+                    matches!(kind, Some("bot_assignments" | "bot_assignment_submitted"));
+                let run = kind == Some("bot_assignment_run");
+                let daily = kind == Some("bot_activation_daily");
+                let idle_timeout = kind == Some("idle_timeout");
+                let error = kind == Some("error");
+                if (assignment || run || daily || idle_timeout || error)
+                    && is_current_connection(fingerprint, source, cx)
+                {
+                    if (idle_timeout || error) && receive_idle_timeout(fingerprint, &message, cx) {
+                        return;
+                    }
+                    if (assignment || error) && receive_assignment_reply(fingerprint, &message, cx)
+                    {
+                        return;
+                    }
+                    if (run || error) && receive_assignment_run(fingerprint, &message, cx) {
+                        return;
+                    }
+                    if (daily || error) && receive_bot_daily(fingerprint, &message, cx) {
+                        return;
+                    }
+                }
+                if !assignment && !run && !daily {
+                    route(fingerprint, &message, cx);
+                }
+            });
         }
     }
     execs.lost();
-    cx.update(|cx| lost(fingerprint, cx));
+    cx.update(|cx| {
+        if is_current_connection(fingerprint, source, cx) {
+            lost(fingerprint, cx);
+        }
+    });
     refused.unwrap_or(State::Connecting)
+}
+
+fn is_current_connection(fingerprint: &str, source: &Weak<Connection>, cx: &App) -> bool {
+    cx.try_global::<Remote>()
+        .and_then(|remote| {
+            remote
+                .machines
+                .list
+                .iter()
+                .find(|m| m.saved.fingerprint == fingerprint)
+        })
+        .and_then(|m| m.connection.as_ref())
+        .is_some_and(|connection| std::ptr::eq(source.as_ptr(), Arc::as_ptr(connection)))
 }
 
 /// `connection` to the machine is up, its server's `hello` saying how it
 /// closes, whether it runs exec and reads Engram, what it runs on and whether it is the
-/// host: it is asked for its sessions, the host for the machine list, and
-/// the tabs following them attach again. The execs its runner sends over
+/// host: it is asked for its sessions so tabs can attach again, and the
+/// host is asked for the machine list. The execs its runner sends over
 /// it, whose answers whoever reads it gives them ([`serve`]).
 fn attached(
     fingerprint: &str,
@@ -855,14 +1952,53 @@ fn attached(
     machine
         .runner
         .connect(Some((connection.clone(), execs.clone())));
-    for follower in machine.followers() {
-        follower.attach(connection.clone());
+    for follower in &mut machine.followers {
+        if follower.attachment == Attachment::Sent {
+            follower.attachment = Attachment::AwaitingList;
+        }
     }
+    machine.listed = false;
+    let source = Arc::downgrade(&connection);
     machine.connection = Some(connection);
     machine.close_undo = close_undo;
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
+    // The relay advertises this only to the server's owner. Transport
+    // (local, SSH or tailnet) alone does not grant that role.
+    machine.idle_timeout = wire::supports_idle_timeout(hello).then(IdleTimeout::default);
+    machine.bots = BotInventory {
+        supported: machine.saved.is_server() && wire::supports_bot_definitions(hello),
+        ..BotInventory::default()
+    };
+    machine.assignments_supported = wire::supports_bot_assignments(hello);
+    machine.runs_supported = wire::supports_bot_assignment_runs(hello);
+    machine.activations_supported = hello["botActivations"] == true;
+    machine.delete_supported = wire::supports_bot_delete(hello);
+    machine.reset_assignment_connection();
     machine.state = State::Connected;
     machine.last_seen = None;
+    if machine
+        .followers
+        .iter()
+        .any(|follower| follower.attachment == Attachment::AwaitingList)
+    {
+        let fingerprint = fingerprint.to_owned();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(REATTACH_LIST_WAIT).await;
+            cx.update(|cx| {
+                // A silent list must not strand followers. Use the last
+                // listing, but never let a timer act on a newer connection.
+                if is_current_connection(&fingerprint, &source, cx)
+                    && let Some(machine) = self::machine(&fingerprint, cx).filter(|m| !m.listed)
+                {
+                    machine.reattach_waiting();
+                    cx.refresh_windows();
+                }
+            });
+        })
+        .detach();
+    }
+    request_idle_timeout(fingerprint, None, cx);
+    refresh_bots(fingerprint, cx);
     refresh_terminals(fingerprint, cx);
     cx.refresh_windows();
     execs
@@ -874,6 +2010,18 @@ fn attached(
 pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     // What this machine's server says of its host.
     if fingerprint == remote_machines::THIS_MACHINE && super::heard_from_this_machine(message, cx) {
+        return;
+    }
+    if matches!(message["type"].as_str(), Some("bot_deleted" | "error"))
+        && receive_bot_deleted(fingerprint, message, cx)
+    {
+        return;
+    }
+    if matches!(
+        message["type"].as_str(),
+        Some("bots" | "bot_created" | "error")
+    ) && receive_bot_reply(fingerprint, message, cx)
+    {
         return;
     }
     made_host(fingerprint, message, cx);
@@ -1313,6 +2461,45 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
     Ok(())
 }
 
+/// Whether the machine whose key is `fingerprint` last listed session
+/// `session` asleep: no agent of its own runs, and a message would start one.
+/// False for a server that doesn't say (one from before hibernation) and for
+/// a session it doesn't list.
+pub fn asleep(fingerprint: &str, session: &str, cx: &App) -> bool {
+    cx.try_global::<Remote>().is_some_and(|remote| {
+        remote
+            .machines
+            .list
+            .iter()
+            .find(|machine| machine.saved.fingerprint == fingerprint)
+            .is_some_and(|machine| listed_asleep(&machine.sessions, &machine.closed, session))
+    })
+}
+
+/// Attach a shown tab that was left out of a reconnect because its session
+/// slept. Once sent, the snapshot is on its way: other frames must not attach
+/// again, even if the session has meanwhile been listed awake.
+pub(crate) fn attach_deferred(fingerprint: &str, session: &str, cx: &mut App) -> bool {
+    let Some(machine) = machine(fingerprint, cx) else {
+        return false;
+    };
+    let Some(connection) = &machine.connection else {
+        return false;
+    };
+    for follower in &mut machine.followers {
+        if follower.attachment == Attachment::Deferred
+            && let Some(remote) = follower.session.upgrade()
+            && remote.following()
+            && remote.session() == session
+        {
+            remote.attach(connection.clone());
+            follower.attachment = Attachment::Sent;
+            return true;
+        }
+    }
+    false
+}
+
 /// Stop the session `session` on the machine whose key is `fingerprint`:
 /// its agent ends there, and the tabs following it are told. With `undo`
 /// (seconds; a server only), its agent runs on hidden that long, and
@@ -1344,8 +2531,9 @@ pub fn close(
         .send(&pi_rpc::remote::relay::close_undoable(session, secs))
         .map_err(|err| format!("{err:#}"))?;
     // Hidden now, not once the server says so: no detached row between.
+    let asleep = listed_asleep(&machine.sessions, &machine.closed, session);
     machine.sessions.retain(|listed| listed.id != session);
-    machine.closed.push(session.to_string());
+    machine.closed.push((session.to_string(), asleep));
     cx.refresh_windows();
     Ok(())
 }
@@ -1360,6 +2548,19 @@ pub fn is_server(fingerprint: &str, cx: &App) -> bool {
             .list
             .iter()
             .any(|machine| machine.saved.fingerprint == fingerprint && machine.saved.is_server())
+    })
+}
+
+/// Whether the machine whose key is `fingerprint` said in its `hello` that a
+/// close with `undo` keeps the agent running that long; one that didn't
+/// stops it at once.
+pub fn offers_close_undo(fingerprint: &str, cx: &App) -> bool {
+    cx.try_global::<Remote>().is_some_and(|remote| {
+        remote
+            .machines
+            .list
+            .iter()
+            .any(|machine| machine.saved.fingerprint == fingerprint && machine.close_undo)
     })
 }
 
@@ -1415,8 +2616,15 @@ fn lost(fingerprint: &str, cx: &mut App) {
         return;
     };
     machine.connection = None;
+    machine.bots.listing = None;
+    // Dropping the sender means the outcome is unknown, not that the write failed.
+    machine.bots.creating = None;
+    // Its answer, if it was sent, is lost with the connection.
+    machine.bots.deleting = None;
+    machine.reset_assignment_connection();
     machine.runner.connect(None);
     machine.terminal_sessions = false;
+    machine.idle_timeout = None;
     machine.terminals = None;
     machine.terminals_error = None;
     machine.listed = false;
@@ -1489,6 +2697,16 @@ fn unreached(saved: Saved, state: State) -> Machine {
         closed: Vec::new(),
         close_undo: false,
         terminal_sessions: false,
+        idle_timeout: None,
+        bots: BotInventory::default(),
+        assignments_supported: false,
+        assignments: HashMap::new(),
+        runs_supported: false,
+        assignment_runs: HashMap::new(),
+        activations_supported: false,
+        delete_supported: false,
+        daily: HashMap::new(),
+        sessions_listed: 0,
         terminals: None,
         terminals_error: None,
         terminal_refresh: 0,
@@ -1745,10 +2963,11 @@ pub(crate) fn reconnect(
     if let Some(connection) = connection {
         let connection = Arc::new(connection);
         let incoming = connection.incoming();
+        let source = Arc::downgrade(&connection);
         let execs = attached(fingerprint, connection, hello, cx);
         let target = fingerprint.to_string();
         let reading = cx.spawn(async move |cx| {
-            serve(&target, incoming, &execs, cx).await;
+            serve(&target, &source, incoming, &execs, cx).await;
         });
         if let Some(machine) = machine(fingerprint, cx) {
             machine._follow = reading;
@@ -1787,7 +3006,7 @@ pub fn start_here(
     let (answer, answered) = async_channel::bounded(1);
     let listed = served.filter(|served| {
         machine.sessions.iter().any(|s| s.id == *served)
-            || machine.closed.iter().any(|closed| closed == served)
+            || machine.closed.iter().any(|(closed, _)| closed == served)
     });
     let sent = match listed {
         Some(session) if attach => {
@@ -1814,7 +3033,8 @@ pub fn start_here(
 }
 
 /// Follow `at` in a tab: what its host sends for it comes on the receiver.
-/// It attaches now when its machine is connected, else once it is.
+/// Opening a tab attaches immediately while connected. With no connection,
+/// the next list decides which followers attach and which defer.
 pub fn follow(
     at: &SessionRef,
     cx: &mut App,
@@ -1825,11 +3045,20 @@ pub fn follow(
         return Err(OPEN.into());
     }
     let (follower, incoming) = RemoteSession::new(&at.session);
-    match &machine.connection {
-        Some(connection) => follower.attach(connection.clone()),
-        None => follower.lost(),
-    }
-    machine.followers.push(Arc::downgrade(&follower));
+    let attachment = match &machine.connection {
+        Some(connection) => {
+            follower.attach(connection.clone());
+            Attachment::Sent
+        }
+        None => {
+            follower.lost();
+            Attachment::AwaitingList
+        }
+    };
+    machine.followers.push(Follower {
+        session: Arc::downgrade(&follower),
+        attachment,
+    });
     Ok((follower, incoming))
 }
 

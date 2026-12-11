@@ -373,6 +373,7 @@ impl SettingsView {
         change: notifications::Change,
         cx: &mut Context<Self>,
     ) {
+        self.notifications.invalidate_test();
         let store = ConfigStore::Notifications;
         let (Some(session), Some(state)) = (self.session.clone(), self.shell_config.state(store))
         else {

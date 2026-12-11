@@ -17,6 +17,30 @@
 //!   `{ok:true}`, or `{error}`.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
 //! - `POST /api/open` `{machine,cwd}`: `{session}`.
+//! - `GET /api/bots?machine=<id>`: the machine's private bot names and ids.
+//! - `POST /api/bot-create` `{machine,name,cwd,instructions}`: create that bot
+//!   and answer `{machine,bot}` with the definition the machine now holds.
+//!   The machine's own validation decides, so a bad name, folder or set of
+//!   instructions is refused with its reason.
+//! - `GET /api/bot-assignments?machine=<id>&botId=<id>`: the bot's history.
+//! - `POST /api/bot-assignments` `{machine,botId,submissionId,text}`: the
+//!   recorded assignment, not a session or running work.
+//! - `GET /api/bot-assignment-replies?machine=<id>&botId=<id>&assignmentId=<id>`:
+//!   queued replies in append order for one assignment.
+//! - `POST /api/bot-assignment-replies` `{machine,botId,assignmentId,replyId,text}`:
+//!   the recorded reply, not delivered input or running work.
+//! - `GET /api/bot-assignment-run?machine=<id>&botId=<id>&assignmentId=<id>`:
+//!   read delivery and session availability without starting anything.
+//! - `POST /api/bot-assignment-run` `{machine,botId,assignmentId}`: explicitly
+//!   start that assignment and return the same run status projection.
+//! - `POST /api/bot-delete` `{machine,botId}`: delete that bot (its
+//!   conversations stay) and answer `{machine,botId,deleted:true}`.
+//! - `GET /api/bot-daily?machine=<id>&botId=<id>`: `{machine,botId,daily}`,
+//!   the bot's daily rule (`{workKey,text}`, with `time` and `days` when
+//!   chosen) or `null`, and `clock` (`{time,utcOffsetMinutes}`) when the
+//!   machine's server reports it.
+//! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
+//!   off with `null`; the same answer.
 //!
 //! Who gets in ([`admit`]): only connections from this machine, naming it
 //! (`127.0.0.1`, `localhost`, `::1`) or its own MagicDNS name as the host,
@@ -37,12 +61,12 @@
 //! before its body is, up to [`HEADERS`] headers (431 past them), and a body
 //! only with a `Content-Length` (411).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -50,6 +74,7 @@ use serde_json::{Value, json};
 
 use crate::hub::{Failure, Hub};
 use crate::tailnet::Tailscale;
+use pi_rpc::remote::relay as wire;
 
 /// The port phone access listens on unless told another.
 pub const DEFAULT_PORT: u16 = 47472;
@@ -174,6 +199,47 @@ const FILES: [(&str, &str, &[u8]); 12] = [
         include_bytes!("../web/badge.png"),
     ),
 ];
+
+/// Give the offline-capable shell only the static catalog text it uses, not
+/// private bot data. Keep both languages in the shell for browser selection.
+fn localized_index(template: &[u8]) -> &[u8] {
+    static INDEX: OnceLock<String> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            let catalogs = [
+                ("en", include_str!("../../core/locales/en.json")),
+                ("es", include_str!("../../core/locales/es.json")),
+            ]
+            .into_iter()
+            .map(|(language, catalog)| {
+                let mut catalog: BTreeMap<String, String> =
+                    serde_json::from_str(catalog).expect("valid interface catalog");
+                catalog.retain(|key, _| {
+                    key.starts_with("phone.bots.")
+                        || key.starts_with("phone.ui.")
+                        || key.starts_with("bots.status.")
+                        || matches!(
+                            key.as_str(),
+                            "bots.title"
+                                | "bots.reload"
+                                | "bots.unavailable"
+                                | "bots.loading"
+                                | "bots.list_failed"
+                                | "bots.empty"
+                        )
+                });
+                (language, catalog)
+            })
+            .collect::<BTreeMap<_, _>>();
+            let json = serde_json::to_string(&catalogs)
+                .expect("interface texts serialize")
+                .replace('<', "\\u003c");
+            std::str::from_utf8(template)
+                .expect("index is UTF-8")
+                .replace("<!--BOT_TEXT-->", &json)
+        })
+        .as_bytes()
+}
 
 /// Phone access listening.
 pub struct Running {
@@ -747,13 +813,35 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/command") => command(hub, &request),
         ("POST", "/api/answer") => answer(hub, &request),
         ("GET", "/api/browse") => browse(hub, &request),
+        ("GET", "/api/bots") => bots(hub, &request),
+        ("POST", "/api/bot-create") => create_bot(hub, &request),
+        ("GET", "/api/bot-assignments") => bot_history(hub, &request),
+        ("POST", "/api/bot-assignments") => submit_bot_assignment(hub, &request),
+        ("GET", "/api/bot-assignment-replies") => bot_assignment_replies(hub, &request),
+        ("POST", "/api/bot-assignment-replies") => append_bot_assignment_reply(hub, &request),
+        ("GET", "/api/bot-assignment-run") => bot_assignment_run(hub, &request),
+        ("POST", "/api/bot-assignment-run") => start_bot_assignment(hub, &request),
+        ("GET", "/api/bot-daily") => bot_daily(hub, &request),
+        ("POST", "/api/bot-daily") => set_bot_daily(hub, &request),
+        ("POST", "/api/bot-delete") => delete_bot(hub, &request),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
         ("POST", "/api/approve") => approve(hub, &request),
         ("GET", "/api/push") => push_state(auth, &request),
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
-        (_, "/api/events" | "/api/session" | "/api/browse")
+        (
+            _,
+            "/api/events" | "/api/session" | "/api/browse" | "/api/bots" | "/api/bot-assignments",
+        )
+        | (
+            _,
+            "/api/bot-assignment-replies"
+            | "/api/bot-assignment-run"
+            | "/api/bot-daily"
+            | "/api/bot-delete"
+            | "/api/bot-create",
+        )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
         | (_, "/api/approve" | "/api/push" | "/api/close") => {
             Err((405, "that method is not served there".into()))
@@ -761,6 +849,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         (_, path) if path.starts_with("/api/") => Err((404, "no such API".into())),
         ("GET", path) => {
             let _ = match FILES.iter().find(|(served, _, _)| *served == path) {
+                Some(("/", kind, bytes)) => {
+                    send(&mut stream, 200, kind, localized_index(bytes), false)
+                }
                 Some((_, kind, bytes)) => send(&mut stream, 200, kind, bytes, false),
                 None => send(
                     &mut stream,
@@ -803,7 +894,151 @@ fn failed(failure: Failure) -> Answer {
         Failure::Unknown(why) => Err((404, why)),
         Failure::Unreachable(why) => Err((502, why)),
         Failure::Refused(why) => Ok(json!({"error": why})),
+        Failure::Unsupported(why) => Err((501, why)),
     }
+}
+
+fn bots(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    hub.bots(machine).or_else(failed)
+}
+
+fn create_bot(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 4) {
+        return Err((
+            400,
+            "expected only machine, name, cwd and instructions".into(),
+        ));
+    }
+    let fields = json!({
+        "name": text(&body, "name")?,
+        "cwd": text(&body, "cwd")?,
+        "instructions": text(&body, "instructions")?,
+    });
+    let spec = wire::BotSpec::parse(&fields).map_err(|why| (400, why))?;
+    hub.bot_create(text(&body, "machine")?, &spec)
+        .or_else(failed)
+}
+
+fn bot_history(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    let bot = request
+        .query("botId")
+        .ok_or((400, "botId is required".into()))?;
+    hub.bot_history(machine, bot).or_else(failed)
+}
+
+fn submit_bot_assignment(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 4) {
+        return Err((
+            400,
+            "expected only machine, botId, submissionId and text".into(),
+        ));
+    }
+    hub.submit_bot_assignment(
+        text(&body, "machine")?,
+        text(&body, "botId")?,
+        text(&body, "submissionId")?,
+        text(&body, "text")?,
+    )
+    .or_else(failed)
+}
+
+fn bot_assignment_replies(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    let bot = request
+        .query("botId")
+        .ok_or((400, "botId is required".into()))?;
+    let assignment = request
+        .query("assignmentId")
+        .ok_or((400, "assignmentId is required".into()))?;
+    hub.bot_assignment_replies(machine, bot, assignment)
+        .or_else(failed)
+}
+
+fn append_bot_assignment_reply(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 5) {
+        return Err((
+            400,
+            "expected only machine, botId, assignmentId, replyId and text".into(),
+        ));
+    }
+    hub.append_bot_assignment_reply(
+        text(&body, "machine")?,
+        text(&body, "botId")?,
+        text(&body, "assignmentId")?,
+        text(&body, "replyId")?,
+        text(&body, "text")?,
+    )
+    .or_else(failed)
+}
+
+fn bot_assignment_run(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    let bot = request
+        .query("botId")
+        .ok_or((400, "botId is required".into()))?;
+    let assignment = request
+        .query("assignmentId")
+        .ok_or((400, "assignmentId is required".into()))?;
+    hub.bot_assignment_run(machine, bot, assignment, false)
+        .or_else(failed)
+}
+
+fn start_bot_assignment(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 3) {
+        return Err((400, "expected only machine, botId and assignmentId".into()));
+    }
+    hub.bot_assignment_run(
+        text(&body, "machine")?,
+        text(&body, "botId")?,
+        text(&body, "assignmentId")?,
+        true,
+    )
+    .or_else(failed)
+}
+
+fn bot_daily(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    let bot = request
+        .query("botId")
+        .ok_or((400, "botId is required".into()))?;
+    hub.bot_daily(machine, bot, None).or_else(failed)
+}
+
+fn set_bot_daily(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    let Some(daily) = body
+        .get("daily")
+        .filter(|_| body.as_object().is_some_and(|fields| fields.len() == 3))
+    else {
+        return Err((400, "expected only machine, botId and daily".into()));
+    };
+    hub.bot_daily(text(&body, "machine")?, text(&body, "botId")?, Some(daily))
+        .or_else(failed)
+}
+
+fn delete_bot(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 2) {
+        return Err((400, "expected only machine and botId".into()));
+    }
+    hub.bot_delete(text(&body, "machine")?, text(&body, "botId")?)
+        .or_else(failed)
 }
 
 fn command(hub: &Hub, request: &Request) -> Answer {
@@ -1019,7 +1254,12 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     };
     let watching = match hub.view(machine, session) {
         Ok(watching) => watching,
-        Err(Failure::Unknown(why) | Failure::Unreachable(why) | Failure::Refused(why)) => {
+        Err(
+            Failure::Unknown(why)
+            | Failure::Unreachable(why)
+            | Failure::Refused(why)
+            | Failure::Unsupported(why),
+        ) => {
             ended(&mut stream, &why);
             return;
         }
@@ -1117,6 +1357,7 @@ fn send(
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         _ => "Bad Gateway",
     };
     let cache = if no_store {

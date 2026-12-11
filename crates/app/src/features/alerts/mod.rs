@@ -16,11 +16,12 @@
 //! process), `tones` (built-in WAVs); timing lives in
 //! `gentle_core::alert_timing`.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 
 use gentle_core::alert_timing::Gate;
-use gentle_core::notifications::{Alert, CONTEXT_HIGH_PERCENT};
+use gentle_core::notifications::{Alert, CONTEXT_HIGH_PERCENT, TestBlock};
 
 mod policy;
 mod sound;
@@ -28,6 +29,52 @@ mod tones;
 
 pub use gentle_core::alert_timing::ContextLatch;
 pub use policy::{apply, policy, policy_file};
+
+/// The outcome of Configuration's Test button. Playback itself is the same
+/// as [`fire`], except that the occurrence and interval gates are skipped.
+pub enum TestOutcome {
+    Played,
+    Blocked { file: PathBuf, block: TestBlock },
+    Busy,
+    CacheUnavailable,
+    CacheWrite { dir: PathBuf, error: String },
+    NoPlayer,
+    Start(String),
+    Exit { code: Option<i32>, stderr: String },
+    TimedOut,
+    Wait(String),
+}
+
+/// Resolve and play one alert exactly as a real event does, returning what
+/// happened. Call this on a background thread: playback can take 11 seconds.
+pub fn test(alert: Alert) -> TestOutcome {
+    let policy = policy();
+    if let Some(block) = policy.test_block(alert) {
+        return TestOutcome::Blocked {
+            file: policy.file,
+            block,
+        };
+    }
+    let Some(sound) = policy.sound(alert) else {
+        return TestOutcome::Blocked {
+            file: policy.file,
+            block: TestBlock::AlertOff,
+        };
+    };
+    match sound::test(sound.to_string()) {
+        Ok(()) => TestOutcome::Played,
+        Err(sound::PlaybackError::Busy) => TestOutcome::Busy,
+        Err(sound::PlaybackError::CacheUnavailable) => TestOutcome::CacheUnavailable,
+        Err(sound::PlaybackError::CacheWrite { dir, error }) => {
+            TestOutcome::CacheWrite { dir, error }
+        }
+        Err(sound::PlaybackError::NoPlayer) => TestOutcome::NoPlayer,
+        Err(sound::PlaybackError::Start(error)) => TestOutcome::Start(error),
+        Err(sound::PlaybackError::Exit { code, stderr }) => TestOutcome::Exit { code, stderr },
+        Err(sound::PlaybackError::TimedOut) => TestOutcome::TimedOut,
+        Err(sound::PlaybackError::Wait(error)) => TestOutcome::Wait(error),
+    }
+}
 
 /// Context-usage threshold (percent). Gentle Shell fixes it in
 /// `lib/context-threshold.ts`; notifications.json has no key for it.

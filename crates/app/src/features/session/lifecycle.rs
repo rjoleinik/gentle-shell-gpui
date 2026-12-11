@@ -90,7 +90,9 @@ impl SessionView {
     /// picks them up when it starts. Packages and the Claude bridge's plan
     /// always need this restart.
     pub fn reload_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.backend.started {
+        // A session asleep has no agent to reload: the one its next wake
+        // starts reads the settings as they are then.
+        if !self.backend.started || self.asleep {
             return;
         }
         if self.transcript.items.is_empty() {
@@ -189,8 +191,9 @@ impl SessionView {
     /// keeping its conversation (the session file is resumed on the new
     /// backend). A tab in the middle of a turn switches when the turn ends.
     pub fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A tab not started yet starts on the new version anyway.
-        if !self.backend.started {
+        // A tab not started yet starts on the new version anyway, and one
+        // asleep has no agent to move: its next wake starts the new one.
+        if !self.backend.started || self.asleep {
             return;
         }
         let waiting = language::text(cx, "session.lifecycle.updated");
@@ -356,6 +359,11 @@ impl SessionView {
             self.start_after_setup(window, cx);
             return;
         }
+        // The start that follows attaches to its server's session, or asks
+        // its server to restart it, and either wakes a session asleep: the
+        // tab is awake from here on, and its server lists it so right after.
+        self.asleep = false;
+        self.waking = None;
         self.backend.after_setup = false;
         self._after_setup = Task::ready(());
         self.shutdown_backend();
@@ -872,19 +880,20 @@ fn served_launch(
 }
 
 /// Apply what the backend sends to the tab `this`, in order, until it stops
-/// or the tab is gone.
+/// or the tab is gone. Each batch is applied at once; its repaint comes at
+/// the stream's pace ([`crate::shared::ui::repaint_stream`]).
 async fn apply_incoming(
     this: &WeakEntity<SessionView>,
     rx: &async_channel::Receiver<pi_rpc::Incoming>,
     cx: &mut AsyncWindowContext,
 ) {
     while let Ok(first) = rx.recv().await {
-        // One update (and one frame) for what is already queued, as much
-        // as `UPDATE_BUDGET` allows.
+        // One update for what is already queued, as much as
+        // `UPDATE_BUDGET` allows.
         let deadline = Instant::now() + UPDATE_BUDGET;
         if this
             .update_in(cx, |this, window, cx| {
-                this.handle_batch(queued_until(first, rx, deadline), window, cx)
+                this.stream_batch(queued_until(first, rx, deadline), window, cx)
             })
             .is_err()
         {

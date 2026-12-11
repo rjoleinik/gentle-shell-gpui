@@ -198,6 +198,20 @@ impl Backend {
             Self::Command { prefix } => prefix.join(" "),
         }
     }
+
+    /// The same short name in the interface language: `text` reads a catalog
+    /// key (`language::text`) and `{}` is the WSL distro. A command's name is
+    /// its argv, which reads as typed; English keeps what [`Self::label`]
+    /// prints.
+    pub fn label_text(&self, text: &dyn Fn(&'static str) -> String) -> String {
+        match self {
+            Self::Local => text("settings.general.runs_on.choice_this_computer"),
+            Self::Wsl { distro } => {
+                text("settings.general.runs_on.label_wsl").replace("{}", distro)
+            }
+            Self::Command { prefix } => prefix.join(" "),
+        }
+    }
 }
 
 /// `(distro, rest)` of `\\wsl.localhost\<distro>\<rest>` or
@@ -318,6 +332,38 @@ mod tests {
             json!({"kind": "ssh"}),
         ] {
             assert_eq!(Backend::from_json(&value), Backend::Local, "{value}");
+        }
+    }
+
+    /// The names the app draws have a text in every language, and English
+    /// keeps the words the screen had.
+    #[test]
+    fn the_backend_names_read_in_the_interface_language() {
+        let backends = [
+            Backend::Local,
+            wsl(),
+            Backend::Command {
+                prefix: vec!["orb".into(), "-m".into(), "dev".into(), "--".into()],
+            },
+        ];
+        let catalog = crate::locale::Catalog::builtin();
+        let english = |key: &'static str| catalog.text(crate::locale::DEFAULT, key).to_string();
+        for backend in &backends {
+            assert_eq!(backend.label_text(&english), backend.label(), "{backend:?}");
+        }
+        for language in crate::locale::LANGUAGES {
+            let text = |key: &'static str| {
+                catalog
+                    .lookup(language.code(), key)
+                    .unwrap_or_else(|| panic!("{key} is missing from {}", language.code()))
+                    .to_string()
+            };
+            for backend in &backends {
+                let name = backend.label_text(&text);
+                assert!(!name.contains("settings."), "{name} is a raw key");
+                assert!(!name.trim().is_empty(), "{backend:?}");
+            }
+            assert!(wsl().label_text(&text).contains("Ubuntu"));
         }
     }
 

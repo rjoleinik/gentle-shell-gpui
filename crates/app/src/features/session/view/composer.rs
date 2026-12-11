@@ -165,7 +165,11 @@ impl SessionView {
             let mut rows = vec![
                 (texts.conversation.clone(), self.title()),
                 (texts.project.clone(), self.cwd().display().to_string()),
-                (texts.backend.clone(), self.credential_backend().label()),
+                (
+                    texts.backend.clone(),
+                    self.credential_backend()
+                        .label_text(&|key| language::text(cx, key)),
+                ),
             ];
             if let Some(model) = &self.models.current {
                 rows.push((

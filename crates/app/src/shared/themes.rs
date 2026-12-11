@@ -555,6 +555,8 @@ const EXAMPLES: &[&str] = &[
     include_str!("../../themes/examples/context-rain.json"),
     include_str!("../../themes/examples/egdev-pulso.json"),
     include_str!("../../themes/examples/panda.json"),
+    include_str!("../../themes/examples/gentle-panda.json"),
+    include_str!("../../themes/examples/gentle-panda-yozakura.json"),
 ];
 
 pub fn example_themes() -> Vec<Theme> {
@@ -2013,6 +2015,12 @@ mod tests {
                     .any(|t| same_name(&t.name, &example.name))
             );
         }
+        // A shipped picture has no folder beside it: it comes built in.
+        let yozakura = examples
+            .iter()
+            .find(|t| t.name == "Gentle Panda Yozakura")
+            .unwrap();
+        assert!(yozakura.background.as_ref().unwrap().image.is_some());
 
         // A user's app theme with an example's name replaces it.
         let mut mine = examples[0].clone();

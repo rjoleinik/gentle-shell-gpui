@@ -15,6 +15,12 @@ use crate::shared::language;
 use crate::shared::ui::{self, ScrollArea as _};
 
 impl SessionView {
+    /// The option the front select's cursor is on.
+    #[cfg(test)]
+    pub(crate) fn dialog_choice(&self) -> usize {
+        self.dialog_cursor()
+    }
+
     fn dialog_cursor(&self) -> usize {
         let Some(dialog) = self.extension.dialogs.front() else {
             return 0;

@@ -192,7 +192,13 @@ impl SessionView {
             )
             .dropdown_caret(true);
 
-        let models = self.filtered_models(cx);
+        // Sorted and searched only while the list shows: the closed picker
+        // drew on every frame the conversation did.
+        let models = if self.live.model_picker {
+            self.filtered_models(cx)
+        } else {
+            Vec::new()
+        };
         let cursor = self.live.model_cursor.min(models.len().saturating_sub(1));
         let current = self.models.current.clone();
         let search = self.model_search.clone();
@@ -207,7 +213,7 @@ impl SessionView {
                 format!(
                     "{} {} {}",
                     language::text(cx, "session.picker.sign_in_there.prefix"),
-                    choice.label(),
+                    choice.label_text(&|key| language::text(cx, key)),
                     language::text(cx, "session.picker.sign_in_there.suffix"),
                 )
             }

@@ -1,6 +1,6 @@
-//! The window's notification center: extensions' informational `notify`
-//! messages (plus a record of warnings and errors, which also toast) collected
-//! from every tab behind a bell in the title bar instead of toasts.
+//! The window's notification center: extensions' failed `notify` messages
+//! (errors, which also toast) collected from every tab behind a bell in the
+//! title bar. Their info and warnings reach neither.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
